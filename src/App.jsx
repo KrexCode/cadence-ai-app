@@ -61,57 +61,27 @@ import {
   Cell,
 } from 'recharts';
 
-// Backward-compatible storage keys so GitHub/Netlify updates never wipe user data
-const STORAGE_KEY = 'cadence_react_habits_v1';
-const THEME_KEY = 'cadence_react_theme_v1';
-const VOICE_PREF_KEY = 'cadence_voice_pref_v1';
-const DASH_PREF_KEY = 'cadence_dash_pref_v1';
-const AUTH_SESSION_KEY = 'cadence_auth_session_v1';
-const LOCAL_USERS_KEY = 'cadence_local_users_v1';
+// All user profiles, habits, challenges, logs, and preferences are stored strictly in Neon PostgreSQL (zero localStorage).
+// On Vercel, vercel.json rewrites /.netlify/functions/api -> /api/cadence automatically so both Vercel & Netlify work.
 const API_BASE = '/.netlify/functions/api';
 
-function loadAuthSession() {
-  try {
-    const raw = localStorage.getItem(AUTH_SESSION_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed?.user?.email) return parsed;
-    }
-  } catch { /* ignore */ }
-  return null;
+function getAuthHeaders(token) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
 }
 
-function getLocalUsers() {
-  try {
-    const raw = localStorage.getItem(LOCAL_USERS_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch { return {}; }
-}
-
-function saveLocalUsers(map) {
-  try { localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(map)); } catch { /* ignore */ }
-}
-
-function getUserDataKey(email) {
-  return `${STORAGE_KEY}_${String(email || '').toLowerCase()}`;
-}
-
-function loadUserLocalData(email) {
-  try {
-    const raw = localStorage.getItem(getUserDataKey(email)) || localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.habits) && parsed.logs && typeof parsed.logs === 'object') {
-        return {
-          habits: parsed.habits,
-          logs: parsed.logs,
-          challenges: Array.isArray(parsed.challenges) ? parsed.challenges : createSampleChallenges(),
-          reminderSettings: parsed.reminderSettings || { enabled: true, dailyCheckInTime: '20:00', lastFiredMap: {} },
-          schemaVersion: 3,
-        };
-      }
-    }
-  } catch { /* ignore */ }
+function normalizeUserData(raw) {
+  if (raw && typeof raw === 'object' && Array.isArray(raw.habits) && raw.logs && typeof raw.logs === 'object') {
+    return {
+      habits: raw.habits,
+      logs: raw.logs,
+      challenges: Array.isArray(raw.challenges) ? raw.challenges : [],
+      reminderSettings: raw.reminderSettings || { enabled: true, dailyCheckInTime: '20:00', lastFiredMap: {} },
+      uiPrefs: raw.uiPrefs && typeof raw.uiPrefs === 'object' ? raw.uiPrefs : undefined,
+      schemaVersion: 3,
+    };
+  }
   return createSampleData();
 }
 
@@ -473,68 +443,18 @@ function createSampleData() {
 }
 
 function loadInitialData() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.habits) && parsed.logs && typeof parsed.logs === 'object') {
-        return {
-          habits: parsed.habits,
-          logs: parsed.logs,
-          challenges: Array.isArray(parsed.challenges) ? parsed.challenges : createSampleChallenges(),
-          reminderSettings: parsed.reminderSettings || {
-            enabled: true,
-            dailyCheckInTime: '20:00',
-            lastFiredMap: {},
-          },
-          schemaVersion: 3,
-        };
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
   return createSampleData();
 }
 
 function loadInitialTheme() {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // ignore
-  }
   return 'dark';
 }
 
 function loadVoicePref() {
-  try {
-    const raw = localStorage.getItem(VOICE_PREF_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        gender: parsed.gender === 'male' ? 'male' : 'female',
-        autoSpeak: typeof parsed.autoSpeak === 'boolean' ? parsed.autoSpeak : true,
-        wakePhrase: (typeof parsed.wakePhrase === 'string' && parsed.wakePhrase.trim()) ? parsed.wakePhrase.trim().toLowerCase() : 'hey cadence',
-        wakeEnabled: Boolean(parsed.wakeEnabled),
-      };
-    }
-  } catch {
-    // ignore
-  }
   return { gender: 'female', autoSpeak: true, wakePhrase: 'hey cadence', wakeEnabled: false };
 }
 
 function loadDashPref() {
-  try {
-    const raw = localStorage.getItem(DASH_PREF_KEY);
-    if (raw) {
-      const p = JSON.parse(raw);
-      if (p.mode === 'preset' || p.mode === 'month' || p.mode === 'custom') return p;
-    }
-  } catch {
-    // ignore
-  }
   return { mode: 'preset', days: 14, month: currentMonthISO(), start: addDays(todayISO(), -13), end: todayISO() };
 }
 
@@ -596,19 +516,23 @@ function selectVoice(gender) {
 }
 
 export default function App() {
-  const [session, setSession] = useState(loadAuthSession);
-  const [authMode, setAuthMode] = useState('register'); // 'register' | 'login'
+  const [session, setSession] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register' | 'forgot'
   const [authForm, setAuthForm] = useState({ fullName: '', email: '', password: '' });
+  const [forgotStep, setForgotStep] = useState(1); // 1 = request code, 2 = verify & reset
+  const [resetCodeDisplay, setResetCodeDisplay] = useState('');
+  const [resetForm, setResetForm] = useState({ code: '', newPassword: '', confirmPassword: '' });
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('local'); // 'synced' | 'syncing' | 'local'
+  const [syncStatus, setSyncStatus] = useState('syncing'); // 'synced' | 'syncing' | 'error'
+  const [syncErrorMsg, setSyncErrorMsg] = useState('');
   const hasLoadedCloudRef = useRef(false);
   const skipNextSaveRef = useRef(false);
   const lastLocalEditRef = useRef(0);
-  const [data, setData] = useState(() => {
-    const s = loadAuthSession();
-    return s?.user?.email ? loadUserLocalData(s.user.email) : createSampleData();
-  });
+  const lastUpdatedAtRef = useRef(null);
+  const [data, setData] = useState(() => createSampleData());
   const [theme, setTheme] = useState(loadInitialTheme);
   const [activeTab, setActiveTab] = useState('dashboard');
 
@@ -672,6 +596,7 @@ export default function App() {
   const [aiOpen, setAiOpen] = useState(false);
   const [voicePref, setVoicePref] = useState(loadVoicePref);
   const [aiInput, setAiInput] = useState('');
+  const [pendingAIFlow, setPendingAIFlow] = useState(null);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [wakeStatus, setWakeStatus] = useState('off'); // 'off' | 'armed' | 'error'
@@ -692,54 +617,120 @@ export default function App() {
 
   const isDark = theme === 'dark';
 
-  // Pull latest data from Neon PostgreSQL for cross-device sync
+  const applyRemoteData = (payload, updatedAt) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (updatedAt && lastUpdatedAtRef.current === updatedAt) return;
+    lastUpdatedAtRef.current = updatedAt || lastUpdatedAtRef.current;
+    const normalized = normalizeUserData(payload);
+    skipNextSaveRef.current = true;
+    setData(normalized);
+    if (normalized.uiPrefs) {
+      if (normalized.uiPrefs.theme === 'light' || normalized.uiPrefs.theme === 'dark') {
+        setTheme(normalized.uiPrefs.theme);
+      }
+      if (normalized.uiPrefs.voicePref && typeof normalized.uiPrefs.voicePref === 'object') {
+        setVoicePref((prev) => ({
+          ...prev,
+          gender: normalized.uiPrefs.voicePref.gender === 'male' ? 'male' : 'female',
+          autoSpeak: normalized.uiPrefs.voicePref.autoSpeak !== false,
+          wakePhrase:
+            typeof normalized.uiPrefs.voicePref.wakePhrase === 'string' && normalized.uiPrefs.voicePref.wakePhrase.trim()
+              ? normalized.uiPrefs.voicePref.wakePhrase.trim().toLowerCase()
+              : prev.wakePhrase,
+        }));
+      }
+      if (normalized.uiPrefs.defaultDashPref && typeof normalized.uiPrefs.defaultDashPref === 'object') {
+        setDefaultDashPref(normalized.uiPrefs.defaultDashPref);
+      }
+    }
+  };
+
+  // Restore existing DB session on page load via HttpOnly cookie (zero localStorage)
+  useEffect(() => {
+    let active = true;
+    const checkSession = async () => {
+      try {
+        const res = await fetch(`${API_BASE}?action=me&t=${Date.now()}`, {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!active) return;
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const json = await res.json();
+          if (json?.user?.email) {
+            hasLoadedCloudRef.current = true;
+            setSession({ token: null, user: json.user, mode: 'neon' });
+            if (json.data) applyRemoteData(json.data, json.updatedAt);
+            setSyncStatus('synced');
+            setSyncErrorMsg('');
+          }
+        }
+      } catch {
+        // Not signed in or DB endpoint unavailable in local preview
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    };
+    checkSession();
+    return () => { active = false; };
+  }, []);
+
+  // Pull latest data from Neon PostgreSQL for instant cross-device sync
   const pullFromCloud = async (silent = false) => {
-    if (!session?.token || session.mode !== 'neon') return;
-    // Skip background poll if user edited locally in the last 1.8s so we don't clobber in-flight saves
-    if (silent && Date.now() - lastLocalEditRef.current < 1800) return;
+    if (!session?.user?.email) return;
+    if (silent && Date.now() - lastLocalEditRef.current < 1500) return;
     try {
       if (!silent) setSyncStatus('syncing');
+      const headers = {};
+      if (session.token) headers.Authorization = `Bearer ${session.token}`;
       const res = await fetch(`${API_BASE}?action=data&t=${Date.now()}`, {
         method: 'GET',
-        headers: { Authorization: `Bearer ${session.token}` },
+        headers,
+        credentials: 'include',
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        setSession(null);
+        setAuthMode('login');
+        setAuthError('Your session expired or your password was changed on another device. Please sign in again.');
+        return;
+      }
       if (!res.ok) {
-        if (!silent) setSyncStatus('local');
+        setSyncStatus('error');
+        setSyncErrorMsg('Could not reach Neon database.');
         return;
       }
       const json = await res.json();
       if (json?.data && typeof json.data === 'object' && Array.isArray(json.data.habits)) {
-        skipNextSaveRef.current = true;
-        setData(json.data);
-        try {
-          localStorage.setItem(getUserDataKey(session.user.email), JSON.stringify(json.data));
-        } catch { /* ignore */ }
+        applyRemoteData(json.data, json.updatedAt);
       }
       hasLoadedCloudRef.current = true;
       setSyncStatus('synced');
+      setSyncErrorMsg('');
       if (!silent) showToast('Synced latest data from Neon DB!', 'success');
     } catch {
-      if (!silent) setSyncStatus('local');
+      setSyncStatus('error');
+      setSyncErrorMsg('Database connection lost. Changes will sync once reconnected.');
     }
   };
 
-  // Auto-pull on mount/session change, on tab focus, and every 10 seconds
+  // Real-time polling: sync on mount, window focus, tab return, and every 3 seconds
   useEffect(() => {
-    if (!session?.token || session.mode !== 'neon') {
+    if (!session?.user?.email) {
       hasLoadedCloudRef.current = false;
-      setSyncStatus('local');
       return;
     }
 
-    hasLoadedCloudRef.current = false;
-    pullFromCloud(true);
-
+    hasLoadedCloudRef.current = true;
     const onFocus = () => pullFromCloud(true);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') pullFromCloud(true);
     };
-    const timer = setInterval(() => pullFromCloud(true), 10000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') pullFromCloud(true);
+    }, 3000);
 
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
@@ -748,53 +739,67 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [session?.token, session?.mode]);
+  }, [session?.user?.email, session?.token]);
 
-  // Persist user data locally & push EVERY edit (including delete/reset/erase) to Neon immediately
+  // Save EVERY change (habits, challenges, logs, deletes, resets, UI prefs) strictly to Neon DB (zero localStorage)
   useEffect(() => {
     if (!session?.user?.email) return;
-    try {
-      localStorage.setItem(getUserDataKey(session.user.email), JSON.stringify(data));
-    } catch { /* ignore */ }
-
-    if (!session.token || session.mode !== 'neon') {
-      setSyncStatus('local');
-      return;
-    }
-
-    // Never push back data that was just pulled from Neon
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
       return;
     }
-    // Wait for initial cloud pull before pushing so a fresh device never overwrites Neon
     if (!hasLoadedCloudRef.current) return;
 
     lastLocalEditRef.current = Date.now();
     const timer = setTimeout(async () => {
       try {
         setSyncStatus('syncing');
+        const payload = {
+          ...data,
+          uiPrefs: {
+            theme,
+            voicePref: {
+              gender: voicePref.gender,
+              autoSpeak: voicePref.autoSpeak,
+              wakePhrase: voicePref.wakePhrase,
+            },
+            defaultDashPref,
+          },
+        };
         const res = await fetch(`${API_BASE}?action=data`, {
           method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${session.token}`,
-          },
-          body: JSON.stringify({ data }),
+          headers: getAuthHeaders(session.token),
+          credentials: 'include',
+          body: JSON.stringify({ data: payload }),
         });
-        if (res.ok) setSyncStatus('synced');
-        else setSyncStatus('local');
+        if (res.status === 401) {
+          setSession(null);
+          setAuthMode('login');
+          setAuthError('Your session expired. Please sign in again.');
+          return;
+        }
+        if (res.ok) {
+          const json = await res.json().catch(() => ({}));
+          if (json?.savedAt) lastUpdatedAtRef.current = json.savedAt;
+          setSyncStatus('synced');
+          setSyncErrorMsg('');
+        } else {
+          setSyncStatus('error');
+          setSyncErrorMsg('Failed to save change to Neon DB.');
+        }
       } catch {
-        setSyncStatus('local');
+        setSyncStatus('error');
+        setSyncErrorMsg('Could not save to Neon DB. Check your connection.');
       }
-    }, 250);
+    }, 200);
 
     return () => clearTimeout(timer);
-  }, [data, session]);
+  }, [data, theme, voicePref.gender, voicePref.autoSpeak, voicePref.wakePhrase, defaultDashPref, session?.user?.email, session?.token]);
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
     setAuthError('');
+    setAuthNotice('');
     const fullName = authForm.fullName.trim();
     const email = authForm.email.trim().toLowerCase();
     const password = authForm.password;
@@ -813,7 +818,6 @@ export default function App() {
     }
 
     setAuthBusy(true);
-    // Try Neon backend (Netlify Function) first
     try {
       const endpoint = `${API_BASE}?action=${authMode}`;
       const body = authMode === 'register'
@@ -822,104 +826,142 @@ export default function App() {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify(body),
       });
       const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const json = await res.json();
-        if (!res.ok) {
-          setAuthError(json.error || 'Authentication failed.');
-          setAuthBusy(false);
-          return;
-        }
-        const nextSession = { token: json.token, user: json.user, mode: 'neon' };
-        skipNextSaveRef.current = true;
-        hasLoadedCloudRef.current = true;
-        setSession(nextSession);
-        try { localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(nextSession)); } catch { /* ignore */ }
-        if (json.data && Array.isArray(json.data.habits)) setData(json.data);
-        else setData(createSampleData());
-        setSyncStatus('synced');
+      if (!contentType.includes('application/json')) {
+        setAuthError('Database API is unavailable here. Please open your deployed Vercel or Netlify app URL.');
         setAuthBusy(false);
         return;
       }
+      const json = await res.json();
+      if (!res.ok) {
+        setAuthError(json.error || 'Authentication failed.');
+        setAuthBusy(false);
+        return;
+      }
+      skipNextSaveRef.current = true;
+      hasLoadedCloudRef.current = true;
+      lastUpdatedAtRef.current = json.updatedAt || null;
+      setSession({ token: json.token || null, user: json.user, mode: 'neon' });
+      if (json.data && Array.isArray(json.data.habits)) {
+        applyRemoteData(json.data, json.updatedAt);
+      } else {
+        setData(createSampleData());
+      }
+      setSyncStatus('synced');
+      setSyncErrorMsg('');
+      setAuthForm({ fullName: '', email: '', password: '' });
+      setAuthBusy(false);
     } catch {
-      // Fallback gracefully when running locally/in preview without Netlify Functions
+      setAuthError('Could not connect to Neon database. Please check your internet connection and DATABASE_URL.');
+      setAuthBusy(false);
     }
+  };
 
-    // Local preview fallback (keeps multi-user profiles working offline/in preview)
-    const users = getLocalUsers();
-    if (authMode === 'register') {
-      if (users[email]) {
-        setAuthError('A profile with this email already exists. Switch to Sign In.');
-        setAuthBusy(false);
-        return;
-      }
-      users[email] = { fullName, email, password };
-      saveLocalUsers(users);
-      const fresh = createSampleData();
-      const nextSession = { token: null, user: { fullName, email }, mode: 'local' };
-      try {
-        localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(nextSession));
-        localStorage.setItem(getUserDataKey(email), JSON.stringify(fresh));
-      } catch { /* ignore */ }
-      setData(fresh);
-      setSession(nextSession);
-      setSyncStatus('local');
-    } else {
-      const existing = users[email];
-      if (!existing || existing.password !== password) {
-        setAuthError('Invalid email or password (in preview mode, register a profile first).');
-        setAuthBusy(false);
-        return;
-      }
-      const nextSession = { token: null, user: { fullName: existing.fullName, email }, mode: 'local' };
-      try { localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(nextSession)); } catch { /* ignore */ }
-      setData(loadUserLocalData(email));
-      setSession(nextSession);
-      setSyncStatus('local');
+  const handleForgotRequest = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthNotice('');
+    const email = authForm.email.trim().toLowerCase();
+    if (!email) {
+      setAuthError('Please enter your registered email address.');
+      return;
     }
-    setAuthBusy(false);
+    setAuthBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}?action=forgot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAuthError(json.error || 'Could not generate reset code.');
+        setAuthBusy(false);
+        return;
+      }
+      setResetCodeDisplay(json.resetCode || '');
+      setResetForm({ code: '', newPassword: '', confirmPassword: '' });
+      setForgotStep(2);
+      setAuthNotice('A 6-digit reset code was generated and stored securely in Neon DB (valid for 15 minutes).');
+    } catch {
+      setAuthError('Could not reach database server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleResetPassword = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthNotice('');
+    const email = authForm.email.trim().toLowerCase();
+    const { code, newPassword, confirmPassword } = resetForm;
+    if (!code.trim()) {
+      setAuthError('Please enter the 6-digit reset code.');
+      return;
+    }
+    if (!newPassword || newPassword.length < 6) {
+      setAuthError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}?action=reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email, code: code.trim(), newPassword }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAuthError(json.error || 'Reset failed.');
+        setAuthBusy(false);
+        return;
+      }
+      skipNextSaveRef.current = true;
+      hasLoadedCloudRef.current = true;
+      lastUpdatedAtRef.current = json.updatedAt || null;
+      setSession({ token: json.token || null, user: json.user, mode: 'neon' });
+      if (json.data && Array.isArray(json.data.habits)) applyRemoteData(json.data, json.updatedAt);
+      setSyncStatus('synced');
+      setForgotStep(1);
+      setResetCodeDisplay('');
+      setResetForm({ code: '', newPassword: '', confirmPassword: '' });
+      showToast('Password reset! Old sessions logged out across all devices.', 'success');
+    } catch {
+      setAuthError('Could not reach database server.');
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleLogout = async () => {
-    if (session?.token && session.mode === 'neon') {
-      try {
-        await fetch(`${API_BASE}?action=logout`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${session.token}` },
-        });
-      } catch { /* ignore */ }
-    }
-    try { localStorage.removeItem(AUTH_SESSION_KEY); } catch { /* ignore */ }
+    try {
+      const headers = {};
+      if (session?.token) headers.Authorization = `Bearer ${session.token}`;
+      await fetch(`${API_BASE}?action=logout`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+      });
+    } catch { /* ignore */ }
+    hasLoadedCloudRef.current = false;
+    lastUpdatedAtRef.current = null;
     setSession(null);
+    setData(createSampleData());
+    setAuthMode('login');
     setAuthForm({ fullName: '', email: '', password: '' });
     setAuthError('');
+    setAuthNotice('');
+    showToast('Signed out securely.', 'info');
   };
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // ignore
-    }
-  }, [theme]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(VOICE_PREF_KEY, JSON.stringify(voicePref));
-    } catch {
-      // ignore
-    }
-  }, [voicePref]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(DASH_PREF_KEY, JSON.stringify(defaultDashPref));
-    } catch {
-      // ignore
-    }
-  }, [defaultDashPref]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1464,99 +1506,490 @@ export default function App() {
     });
   };
 
-  // ==================== AI ASSISTANT ENGINE ====================
+  // ==================== INTERACTIVE MULTILINGUAL AI ASSISTANT ENGINE ====================
+  const formatTime12 = (hhmm) => {
+    if (!hhmm || !hhmm.includes(':')) return hhmm || '';
+    const [hStr, mStr] = hhmm.split(':');
+    const h = Number(hStr);
+    const m = String(mStr).padStart(2, '0');
+    const period = h >= 12 ? 'PM' : 'AM';
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${h12}:${m} ${period} (${hhmm})`;
+  };
+
+  const pushAIMessage = (text, actions = null) => {
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const botMsg = { id: 'a_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5), role: 'assistant', text, time: nowTime, actions };
+    setMessages((prev) => [...prev, botMsg]);
+    if (voicePref.autoSpeak) speakText(text.replace(/\*\*/g, ''));
+  };
+
+  const confirmPendingAI = (flowOverride = null) => {
+    const flow = flowOverride || pendingAIFlow;
+    if (!flow) return;
+    const hhmm = flow.timeHHMM || '09:00';
+    const cleanTitle = (flow.name || 'Daily Activity').trim();
+    const lowerTitle = cleanTitle.toLowerCase();
+    const icon = lowerTitle.includes('water') || lowerTitle.includes('pani') || lowerTitle.includes('પાણી')
+      ? '💧'
+      : lowerTitle.includes('read') || lowerTitle.includes('book') || lowerTitle.includes('study')
+      ? '📚'
+      : lowerTitle.includes('run') || lowerTitle.includes('walk') || lowerTitle.includes('gym') || lowerTitle.includes('workout') || lowerTitle.includes('yoga')
+      ? '🏃'
+      : lowerTitle.includes('medit')
+      ? '🧘'
+      : lowerTitle.includes('sleep') || lowerTitle.includes('night')
+      ? '🌙'
+      : '🎯';
+
+    if (flow.type === 'daily_reminder') {
+      setData((prev) => ({
+        ...prev,
+        reminderSettings: { ...(prev.reminderSettings || {}), enabled: true, dailyCheckInTime: hhmm },
+      }));
+      showToast(`Default in-app daily reminder saved for ${formatTime12(hhmm)}!`, 'success');
+      setPendingAIFlow(null);
+      pushAIMessage(`Done! Your default in-app daily check-in reminder is saved for ${formatTime12(hhmm)} and synced to Neon DB. No Google Calendar redirect needed.`);
+      return;
+    }
+
+    // Add habit + default in-app reminder directly (NO redirect to Google Calendar!)
+    const newHabit = {
+      id: 'h_' + Date.now(),
+      name: cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1),
+      category: lowerTitle.includes('study') || lowerTitle.includes('read') || lowerTitle.includes('work') ? 'Productivity' : 'Health',
+      time: Number(hhmm.split(':')[0]) < 12 ? 'Morning' : Number(hhmm.split(':')[0]) < 17 ? 'Afternoon' : 'Evening',
+      icon,
+      color: '#6366f1',
+      reminderTime: hhmm,
+      note: 'Added via Cadence AI',
+    };
+    setData((prev) => ({
+      ...prev,
+      habits: [...prev.habits, newHabit],
+      reminderSettings: { ...(prev.reminderSettings || {}), enabled: true },
+    }));
+    showToast(`Saved "${newHabit.name}" with in-app reminder at ${formatTime12(hhmm)}!`, 'success');
+    setPendingAIFlow(null);
+    pushAIMessage(`All set! Added "${newHabit.name}" with a default in-app reminder at ${formatTime12(hhmm)}. It's saved straight to Neon DB and active across your devices (no Google Alerts redirect).`);
+  };
+
+  const handleAIActionClick = (action) => {
+    if (!action) return;
+    if (action.kind === 'cancel') {
+      setPendingAIFlow(null);
+      pushAIMessage('Cancelled! Let me know whenever you want to add an activity or set a reminder.');
+      return;
+    }
+    if (action.kind === 'set_time') {
+      const base = pendingAIFlow || { type: 'activity_reminder', name: null };
+      const updated = { ...base, timeHHMM: action.value };
+      setPendingAIFlow(updated);
+      if (!updated.name) {
+        pushAIMessage(
+          `Got it — time set to ${formatTime12(action.value)}. What activity or habit should I add for that time?`,
+          [{ label: 'Cancel', kind: 'cancel', style: 'ghost' }]
+        );
+      } else {
+        pushAIMessage(
+          `Ready to save "${updated.name}" with a default in-app reminder at ${formatTime12(action.value)}? (No Google Calendar redirect — saves straight to Neon DB.)`,
+          [
+            { label: 'Confirm & Save', kind: 'confirm', style: 'primary' },
+            { label: 'Change Time', kind: 'ask_ampm', style: 'secondary' },
+            { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+          ]
+        );
+      }
+      return;
+    }
+    if (action.kind === 'ask_ampm') {
+      const base = pendingAIFlow || { type: 'activity_reminder', name: null };
+      const h = base.hour12 || (base.timeHHMM ? (Number(base.timeHHMM.split(':')[0]) % 12 || 12) : 10);
+      const m = base.minute || (base.timeHHMM ? Number(base.timeHHMM.split(':')[1]) : 0);
+      const mm = String(m).padStart(2, '0');
+      const amVal = `${String(h === 12 ? 0 : h).padStart(2, '0')}:${mm}`;
+      const pmVal = `${String(h === 12 ? 12 : h + 12).padStart(2, '0')}:${mm}`;
+      pushAIMessage(
+        `Should I set "${base.name || 'this activity'}" for morning or night?`,
+        [
+          { label: `${h}:${mm} AM (${amVal})`, kind: 'set_time', value: amVal, style: 'secondary' },
+          { label: `${h}:${mm} PM (${pmVal})`, kind: 'set_time', value: pmVal, style: 'secondary' },
+          { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+        ]
+      );
+      return;
+    }
+    if (action.kind === 'confirm') {
+      confirmPendingAI();
+      return;
+    }
+    if (action.kind === 'prompt') {
+      processAICommand(action.value);
+    }
+  };
+
+  const extractTimeDetails = (text) => {
+    const lower = text.toLowerCase();
+    const isAM = /\b(am|a\.m\.|morning|subah|savare|savar|mañana|manana)\b|સવારે|સુબહ|सुबह/.test(lower);
+    const isPM = /\b(pm|p\.m\.|evening|night|afternoon|shaam|sham|raat|rat|saanj|sanj|tarde|noche)\b|સાંજે|રાત્રે|रात|शाम/.test(lower);
+
+    // Match HH:MM (e.g., 10:30, 22:00)
+    const colonMatch = lower.match(/\b(\d{1,2})\s*:\s*(\d{2})\b/);
+    if (colonMatch) {
+      let h = Number(colonMatch[1]);
+      const m = Math.min(59, Number(colonMatch[2]));
+      const mm = String(m).padStart(2, '0');
+      if (h > 12 && h <= 23) {
+        return { hhmm: `${String(h).padStart(2, '0')}:${mm}`, hour12: h % 12 || 12, minute: m, ambiguous: false };
+      }
+      if (h === 0) return { hhmm: `00:${mm}`, hour12: 12, minute: m, ambiguous: false };
+      if (h === 24) return { hhmm: `00:${mm}`, hour12: 12, minute: m, ambiguous: false };
+      if (isAM) {
+        const hh = String(h === 12 ? 0 : h).padStart(2, '0');
+        return { hhmm: `${hh}:${mm}`, hour12: h, minute: m, ambiguous: false };
+      }
+      if (isPM) {
+        const hh = String(h === 12 ? 12 : h + 12).padStart(2, '0');
+        return { hhmm: `${hh}:${mm}`, hour12: h, minute: m, ambiguous: false };
+      }
+      return { hhmm: null, hour12: h === 12 ? 12 : h, minute: m, ambiguous: true };
+    }
+
+    // Match bare hour after time markers or words like "at 10", "10 baje", "10 vage", "10 વાગ્યે", "10 am/pm"
+    const bareMatch = lower.match(/(?:\b(?:at|@|for|around|on|to|by)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:am|pm|a\.m\.|p\.m\.|baje|bje|vage|vaje|hrs|hours|o'clock|oclock|વાગ્યે|बजे))/);
+    if (bareMatch) {
+      let h = Number(bareMatch[1] || bareMatch[2]);
+      if (h >= 0 && h <= 24) {
+        if (h === 24) return { hhmm: '00:00', hour12: 12, minute: 0, ambiguous: false };
+        if (h > 12) return { hhmm: `${String(h).padStart(2, '0')}:00`, hour12: h % 12 || 12, minute: 0, ambiguous: false };
+        if (h === 0) return { hhmm: '00:00', hour12: 12, minute: 0, ambiguous: false };
+        if (isAM) {
+          const hh = String(h === 12 ? 0 : h).padStart(2, '0');
+          return { hhmm: `${hh}:00`, hour12: h, minute: 0, ambiguous: false };
+        }
+        if (isPM) {
+          const hh = String(h === 12 ? 12 : h + 12).padStart(2, '0');
+          return { hhmm: `${hh}:00`, hour12: h, minute: 0, ambiguous: false };
+        }
+        return { hhmm: null, hour12: h, minute: 0, ambiguous: true };
+      }
+    }
+    return null;
+  };
+
+  const extractActivityName = (text) => {
+    let cleaned = text
+      .replace(/\b(please|pls|plz|hey|hi|hello|cadence|can you|could you|i want to|i need to|set|add|create|make|schedule|remind|me|reminder|alarm|alert|activity|habit|task|daily|routine|at|for|around|on|to|by|the|a|an|my|this|is|called|named|thing|want|am|pm|morning|evening|night|afternoon|subah|savare|shaam|raat|baje|vage|yaad|dilao|dila|karo|karna|rakhna|lagao|add karo|set karo|recordar|agregar)\b/gi, ' ')
+      .replace(/\b\d{1,2}\s*(:\s*\d{2})?\b/g, ' ')
+      .replace(/[વાગ્યેયાદકરોસવારેસાંજેરાત્રેबजेयादसुबहशामरातकरो]/g, ' ')
+      .replace(/[,?.!@:;]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length < 2) return null;
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  };
+
   const processAICommand = (rawText) => {
     const text = rawText.trim();
     if (!text) return;
     const lower = text.toLowerCase();
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const userMsg = { id: 'u_' + Date.now(), role: 'user', text, time: nowTime };
-    let reply = '';
+    setMessages((prev) => [...prev, userMsg]);
 
-    if (lower.includes('remind') || lower.includes('alarm') || lower.includes('notification')) {
-      const timeMatch = lower.match(/(\d{1,2}):(\d{2})/);
-      if (timeMatch) {
-        const hh = String(Math.min(23, Number(timeMatch[1]))).padStart(2, '0');
-        const mm = String(Math.min(59, Number(timeMatch[2]))).padStart(2, '0');
-        const hhmm = `${hh}:${mm}`;
-        setData((prev) => ({
-          ...prev,
-          reminderSettings: { ...(prev.reminderSettings || {}), enabled: true, dailyCheckInTime: hhmm },
-        }));
-        setActiveTab('reminders');
-        reply = `Set your daily check-in reminder to ${hhmm}! Open the Reminders tab anytime to sync it to Google Calendar for real phone notifications.`;
-      } else {
-        setActiveTab('reminders');
-        reply = 'Opening the Reminders tab where you can enable notifications, test alerts, or send 1-tap reminders to Google Calendar on your phone.';
+    // Multilingual intent flags
+    const isCancel = /^(no|cancel|stop|nevermind|never mind|nahi|mat|na|nah|નો|ના|રદ|नहीं|मत)\b/.test(lower);
+    const isConfirm = /^(yes|yeah|yep|ok|okay|confirm|save|sure|do it|done|haa|ha|haan|theek|thik|sahi|done karo|save karo|હા|કરો|si|sí)\b/.test(lower);
+
+    // Handle active multi-turn conversational flow FIRST!
+    if (pendingAIFlow) {
+      if (isCancel) {
+        setPendingAIFlow(null);
+        pushAIMessage('Okay, cancelled! What else can I help you with?');
+        return;
       }
-    } else if (lower.includes('challenge') || lower.includes('challange') || lower.includes('goal for')) {
-      const numMatch = lower.match(/(\d+)\s*(day|days|week|weeks|month|months)/);
+
+      if (isConfirm && pendingAIFlow.name && pendingAIFlow.timeHHMM) {
+        confirmPendingAI(pendingAIFlow);
+        return;
+      }
+
+      const timeInfo = extractTimeDetails(text);
+      let updated = { ...pendingAIFlow };
+      let resolvedTime = false;
+
+      if (timeInfo) {
+        if (timeInfo.hhmm) {
+          updated.timeHHMM = timeInfo.hhmm;
+          updated.hour12 = timeInfo.hour12;
+          updated.minute = timeInfo.minute;
+          resolvedTime = true;
+        } else if (timeInfo.ambiguous) {
+          updated.hour12 = timeInfo.hour12;
+          updated.minute = timeInfo.minute;
+        }
+      } else if (/\b(am|morning|subah|savare|savar)\b|સવારે|सुबह/.test(lower) && updated.hour12) {
+        const hh = String(updated.hour12 === 12 ? 0 : updated.hour12).padStart(2, '0');
+        updated.timeHHMM = `${hh}:${String(updated.minute || 0).padStart(2, '0')}`;
+        resolvedTime = true;
+      } else if (/\b(pm|evening|night|shaam|raat|saanj|afternoon)\b|સાંજે|રાત્રે|रात|शाम/.test(lower) && updated.hour12) {
+        const hh = String(updated.hour12 === 12 ? 12 : updated.hour12 + 12).padStart(2, '0');
+        updated.timeHHMM = `${hh}:${String(updated.minute || 0).padStart(2, '0')}`;
+        resolvedTime = true;
+      }
+
+      // If user sent an activity name (not just AM/PM or bare time)
+      const possibleName = extractActivityName(text);
+      if (possibleName && !updated.name) {
+        updated.name = possibleName;
+      } else if (possibleName && resolvedTime && possibleName.length > 2) {
+        updated.name = possibleName;
+      }
+
+      setPendingAIFlow(updated);
+
+      if (!updated.timeHHMM && updated.hour12) {
+        const h = updated.hour12;
+        const mm = String(updated.minute || 0).padStart(2, '0');
+        const amVal = `${String(h === 12 ? 0 : h).padStart(2, '0')}:${mm}`;
+        const pmVal = `${String(h === 12 ? 12 : h + 12).padStart(2, '0')}:${mm}`;
+        pushAIMessage(
+          updated.name
+            ? `Almost done! Is "${updated.name}" at ${h}:${mm} AM (${amVal}) or ${h}:${mm} PM (${pmVal})?`
+            : `Got it! Two quick questions: 1) What activity should I add? And 2) Is ${h}:${mm} AM (${amVal}) or PM (${pmVal})?`,
+          [
+            { label: `${h}:${mm} AM (${amVal})`, kind: 'set_time', value: amVal, style: 'secondary' },
+            { label: `${h}:${mm} PM (${pmVal})`, kind: 'set_time', value: pmVal, style: 'secondary' },
+            { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+          ]
+        );
+        return;
+      }
+
+      if (!updated.name) {
+        pushAIMessage(
+          `Time locked in for ${formatTime12(updated.timeHHMM)}! What activity or habit should I add for that time?`,
+          [{ label: 'Cancel', kind: 'cancel', style: 'ghost' }]
+        );
+        return;
+      }
+
+      // Both name and time are ready -> ask for confirmation before saving default in-app reminder
+      pushAIMessage(
+        `Ready to save "${updated.name}" with a default in-app reminder at ${formatTime12(updated.timeHHMM)}? (Saves straight to Neon DB — no Google Alerts redirect.)`,
+        [
+          { label: 'Confirm & Save', kind: 'confirm', style: 'primary' },
+          { label: 'Change Time', kind: 'ask_ampm', style: 'secondary' },
+          { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+        ]
+      );
+      return;
+    }
+
+    // Standard single-turn & intent-aware routing (multilingual)
+    const isReminderOrSchedule = /\b(remind|alarm|alert|activity|schedule|timer|yaad|notification|baje|vage|set|add|create)\b|યાદ|વાગ્યે|याद|बजे|recordar|agregar/.test(lower);
+    const isChallenge = lower.includes('challenge') || lower.includes('challange') || lower.includes('goal for');
+    const isDelete = /\b(delete|remove|hata|hatao|drop|erase)\b|કાઢો|हटाओ/.test(lower);
+    const isProgress = /\b(score|progress|status|summary|report|stats|how am i|kitna)\b|પ્રગતિ|प्रगति/.test(lower);
+    const isSync = /\b(sync|refresh|reload)\b/.test(lower);
+    const isLogout = /\b(logout|log out|sign out|exit account)\b/.test(lower);
+
+    if (isDelete) {
+      const matchedHabit = data.habits.find((h) => lower.includes(h.name.toLowerCase()));
+      const matchedChallenge = (data.challenges || []).find((c) => lower.includes(c.title.toLowerCase()));
+      if (matchedChallenge && isChallenge) {
+        setData((prev) => ({ ...prev, challenges: (prev.challenges || []).filter((c) => c.id !== matchedChallenge.id) }));
+        pushAIMessage(`Deleted challenge "${matchedChallenge.title}" and synced to Neon DB.`);
+      } else if (matchedHabit) {
+        setData((prev) => {
+          const nextLogs = {};
+          Object.entries(prev.logs || {}).forEach(([k, v]) => {
+            const copy = { ...(v || {}) };
+            delete copy[matchedHabit.id];
+            nextLogs[k] = copy;
+          });
+          return { ...prev, habits: prev.habits.filter((h) => h.id !== matchedHabit.id), logs: nextLogs };
+        });
+        pushAIMessage(`Deleted habit "${matchedHabit.name}" across all your devices.`);
+      } else {
+        pushAIMessage('Which habit or challenge should I delete? Tell me its exact name (e.g., "Delete Reading").');
+      }
+      return;
+    }
+
+    if (isChallenge) {
+      const numMatch = lower.match(/(\d+)\s*(day|days|week|weeks|month|months|din|hafta|mahina)/);
       const count = numMatch ? Number(numMatch[1]) : 7;
       const rawUnit = numMatch ? numMatch[2] : 'day';
-      const unit = rawUnit.startsWith('week') ? 'week' : rawUnit.startsWith('month') ? 'month' : 'day';
+      const unit = rawUnit.startsWith('week') || rawUnit.startsWith('hafta') ? 'week' : rawUnit.startsWith('month') || rawUnit.startsWith('mahina') ? 'month' : 'day';
       let title = text
-        .replace(/create|add|make|start|set|me|a|an|new|one|please|challenge|challange|goal|for|of|to/gi, ' ')
-        .replace(/\d+\s*(day|days|week|weeks|month|months)/gi, ' ')
+        .replace(/create|add|make|start|set|me|a|an|new|one|please|challenge|challange|goal|for|of|to|karo|banao/gi, ' ')
+        .replace(/\d+\s*(day|days|week|weeks|month|months|din|hafta|mahina)/gi, ' ')
         .replace(/\s+/g, ' ')
         .trim();
       if (!title || title.length < 2) title = `${count}-${unit} Consistency Sprint`;
       else title = title.charAt(0).toUpperCase() + title.slice(1);
-      const icon = lower.includes('water') ? '💧' : lower.includes('read') ? '📚' : lower.includes('run') || lower.includes('walk') ? '🏃' : lower.includes('sugar') ? '🥗' : '🔥';
+      const icon = lower.includes('water') || lower.includes('pani') ? '💧' : lower.includes('read') ? '📚' : lower.includes('run') || lower.includes('walk') ? '🏃' : lower.includes('sugar') ? '🥗' : '🔥';
       const created = addChallengeDirect({ title, icon, durationCount: count, durationUnit: unit, note: 'Created via Cadence AI' });
       setActiveTab('challenges');
-      reply = `Created your ${created.totalDays}-day challenge: "${created.title}". I also added a 09:00 reminder you can sync to Google Calendar!`;
-    } else if ((lower.includes('add') || lower.includes('create') || lower.includes('new')) && lower.includes('habit')) {
-      let name = text.replace(/add|create|make|a|an|new|daily|habit|called|named|for|me|please/gi, ' ').replace(/\s+/g, ' ').trim();
-      if (!name) name = 'Daily Mindful Habit';
-      else name = name.charAt(0).toUpperCase() + name.slice(1);
-      setData((prev) => ({
-        ...prev,
-        habits: [...prev.habits, { id: 'h_' + Date.now(), name, category: 'Health', time: 'Anytime', icon: '🎯', color: '#6366f1', reminderTime: '08:00', note: 'Added by Cadence AI' }],
-      }));
-      showToast(`Habit added: ${name}`, 'success');
-      reply = `Added daily habit "${name}" with a default 08:00 reminder!`;
-    } else if (lower.includes('complete all') || lower.includes('mark all')) {
-      markAllForDate(todayISO());
-      reply = `Done! Marked all ${data.habits.length} habits complete for today.`;
-    } else if (lower.includes('dark mode')) {
-      setTheme('dark');
-      reply = 'Switched to dark mode.';
-    } else if (lower.includes('light mode')) {
-      setTheme('light');
-      reply = 'Switched to light mode.';
-    } else if (lower.includes('achievement') || lower.includes('trophy')) {
-      setActiveTab('achievements');
-      reply = `Showing your trophy shelf! You've earned ${completedChallenges.length} trophies.`;
-    } else if (lower.includes('checklist')) {
-      setActiveTab('checklist');
-      reply = 'Opening your daily checklist.';
-    } else if (lower.includes('grid') || lower.includes('matrix')) {
-      setActiveTab('matrix');
-      reply = 'Opening the consistency grid.';
-    } else if (lower.includes('dashboard') || lower.includes('overview')) {
-      setActiveTab('dashboard');
-      reply = 'Back on your dashboard overview.';
-    } else if (lower.includes('male voice')) {
-      setVoicePref((p) => ({ ...p, gender: 'male' }));
-      reply = 'Switched to male voice.';
-    } else if (lower.includes('female voice')) {
-      setVoicePref((p) => ({ ...p, gender: 'female' }));
-      reply = 'Switched to female voice.';
-    } else if (lower.includes('score') || lower.includes('progress') || lower.includes('status')) {
-      reply = `Today: ${todayDone}/${todayTotal} (${todayPct}%). Your selected range (${activeRangeLabel}) averages ${consistencyRange}%. Overall 30-day tier is ${currentTier.name} (${consistency30}%).`;
-    } else {
-      const matched = data.habits.find((h) => lower.includes(h.name.toLowerCase()));
-      if (matched && (lower.includes('done') || lower.includes('mark') || lower.includes('complete'))) {
-        toggleHabit(matched.id, todayISO());
-        reply = `Toggled "${matched.name}" for today!`;
-      } else {
-        reply = 'Try asking: "Remind me at 20:30", "Create a 7 day water challenge", "Add a habit called Morning Stretch", "Show achievements", or "What is my progress?"';
-      }
+      pushAIMessage(`Created your ${created.totalDays}-day challenge: "${created.title}" with a default in-app reminder at 09:00 AM (saved to Neon DB — no redirect).`);
+      return;
     }
 
-    const botMsg = { id: 'a_' + (Date.now() + 1), role: 'assistant', text: reply, time: nowTime };
-    setMessages((prev) => [...prev, userMsg, botMsg]);
-    if (voicePref.autoSpeak) speakText(reply);
+    if (isReminderOrSchedule && !isProgress && !lower.includes('achievement') && !lower.includes('dashboard') && !lower.includes('dark mode') && !lower.includes('light mode')) {
+      const timeInfo = extractTimeDetails(text);
+      const activityName = extractActivityName(text);
+
+      // Case 1: User gave a time (e.g., "set activity at 10")
+      if (timeInfo) {
+        if (timeInfo.ambiguous) {
+          const h = timeInfo.hour12;
+          const mm = String(timeInfo.minute || 0).padStart(2, '0');
+          const amVal = `${String(h === 12 ? 0 : h).padStart(2, '0')}:${mm}`;
+          const pmVal = `${String(h === 12 ? 12 : h + 12).padStart(2, '0')}:${mm}`;
+          const isDailyCheckin = /\b(check[- ]?in|daily reminder)\b/.test(lower) && !activityName;
+          setPendingAIFlow({
+            type: isDailyCheckin ? 'daily_reminder' : 'activity_reminder',
+            name: activityName,
+            hour12: h,
+            minute: timeInfo.minute || 0,
+            timeHHMM: null,
+          });
+          pushAIMessage(
+            activityName
+              ? `Sure! Before I save "${activityName}", did you mean ${h}:${mm} AM (${amVal}) or ${h}:${mm} PM (${pmVal})?`
+              : `Happy to set that! Two quick details: 1) What activity/habit should I add? And 2) Is ${h}:${mm} morning (${h}:${mm} AM / ${amVal}) or night (${h}:${mm} PM / ${pmVal})?`,
+            [
+              { label: `${h}:${mm} AM (${amVal})`, kind: 'set_time', value: amVal, style: 'secondary' },
+              { label: `${h}:${mm} PM (${pmVal})`, kind: 'set_time', value: pmVal, style: 'secondary' },
+              { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+            ]
+          );
+          return;
+        }
+
+        // Unambiguous time (e.g. 22:00 or 10 PM)
+        const isDailyCheckin = /\b(check[- ]?in|daily reminder)\b/.test(lower) && !activityName;
+        if (isDailyCheckin) {
+          setPendingAIFlow({ type: 'daily_reminder', name: 'Daily Check-In', timeHHMM: timeInfo.hhmm, hour12: timeInfo.hour12, minute: timeInfo.minute });
+          pushAIMessage(
+            `Confirm setting your default in-app daily check-in reminder to ${formatTime12(timeInfo.hhmm)}? (No Google Alerts redirect.)`,
+            [
+              { label: 'Confirm & Save', kind: 'confirm', style: 'primary' },
+              { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+            ]
+          );
+          return;
+        }
+
+        if (!activityName) {
+          setPendingAIFlow({ type: 'activity_reminder', name: null, timeHHMM: timeInfo.hhmm, hour12: timeInfo.hour12, minute: timeInfo.minute });
+          pushAIMessage(
+            `Got the time (${formatTime12(timeInfo.hhmm)})! What activity or habit would you like me to add for that time?`,
+            [{ label: 'Cancel', kind: 'cancel', style: 'ghost' }]
+          );
+          return;
+        }
+
+        // Both unambiguous time AND activity name present -> confirm before saving default in-app reminder!
+        setPendingAIFlow({ type: 'activity_reminder', name: activityName, timeHHMM: timeInfo.hhmm, hour12: timeInfo.hour12, minute: timeInfo.minute });
+        pushAIMessage(
+          `Ready to save "${activityName}" with a default in-app reminder at ${formatTime12(timeInfo.hhmm)}? (Saves straight to Neon DB — no Google Alerts redirect.)`,
+          [
+            { label: 'Confirm & Save', kind: 'confirm', style: 'primary' },
+            { label: 'Change Time', kind: 'ask_ampm', style: 'secondary' },
+            { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+          ]
+        );
+        return;
+      }
+
+      // Case 2: User asked to add an activity/habit without giving a time
+      if (activityName && (lower.includes('add') || lower.includes('create') || lower.includes('new') || lower.includes('habit') || lower.includes('activity'))) {
+        setPendingAIFlow({ type: 'activity_reminder', name: activityName, timeHHMM: null, hour12: null, minute: 0 });
+        pushAIMessage(
+          `Great! What time should I set the in-app reminder for "${activityName}"? (You can type a time like "8:00 AM", "10 PM", or "21:30".)`,
+          [
+            { label: '08:00 AM', kind: 'set_time', value: '08:00', style: 'secondary' },
+            { label: '10:00 AM', kind: 'set_time', value: '10:00', style: 'secondary' },
+            { label: '09:00 PM (21:00)', kind: 'set_time', value: '21:00', style: 'secondary' },
+            { label: 'Cancel', kind: 'cancel', style: 'ghost' },
+          ]
+        );
+        return;
+      }
+
+      setActiveTab('reminders');
+      pushAIMessage('What activity and time would you like to set a reminder for? Example: "Set activity Drink water at 10 PM".');
+      return;
+    }
+
+    if (lower.includes('complete all') || lower.includes('mark all')) {
+      markAllForDate(todayISO());
+      pushAIMessage(`Done! Marked all ${data.habits.length} habits complete for today.`);
+    } else if (lower.includes('dark mode')) {
+      setTheme('dark');
+      pushAIMessage('Switched to dark mode.');
+    } else if (lower.includes('light mode')) {
+      setTheme('light');
+      pushAIMessage('Switched to light mode.');
+    } else if (lower.includes('achievement') || lower.includes('trophy')) {
+      setActiveTab('achievements');
+      pushAIMessage(`Showing your trophy shelf! You've earned ${completedChallenges.length} trophies.`);
+    } else if (lower.includes('checklist')) {
+      setActiveTab('checklist');
+      pushAIMessage('Opening your daily checklist.');
+    } else if (lower.includes('grid') || lower.includes('matrix')) {
+      setActiveTab('matrix');
+      pushAIMessage('Opening the consistency grid.');
+    } else if (lower.includes('dashboard') || lower.includes('overview')) {
+      setActiveTab('dashboard');
+      pushAIMessage('Back on your dashboard overview.');
+    } else if (lower.includes('data') || lower.includes('backup') || lower.includes('export')) {
+      setActiveTab('habits');
+      pushAIMessage('Opening Data & Sync settings.');
+    } else if (lower.includes('male voice')) {
+      setVoicePref((p) => ({ ...p, gender: 'male' }));
+      pushAIMessage('Switched to male voice.');
+    } else if (lower.includes('female voice')) {
+      setVoicePref((p) => ({ ...p, gender: 'female' }));
+      pushAIMessage('Switched to female voice.');
+    } else if (isSync) {
+      pullFromCloud(false);
+      pushAIMessage('Syncing the latest data from Neon DB right now!');
+    } else if (isLogout) {
+      pushAIMessage('Signing you out securely.');
+      setTimeout(() => handleLogout(), 400);
+    } else if (isProgress) {
+      const chAll = data.challenges || [];
+      const chAvg = chAll.length
+        ? Math.round(chAll.reduce((a, c) => a + Math.min(100, Math.round(((c.status === 'completed' ? Math.max(1, c.totalDays || 1) : (c.completedDates || []).length) / Math.max(1, c.totalDays || 1)) * 100)), 0) / chAll.length)
+        : 0;
+      const combined = chAll.length ? Math.round((todayPct + chAvg) / 2) : todayPct;
+      pushAIMessage(`Habits today: ${todayDone}/${todayTotal} (${todayPct}%). Challenges: ${completedChallenges.length}/${chAll.length} trophies (${chAvg}% avg). Combined overall: ${combined}%. Range (${activeRangeLabel}) averages ${consistencyRange}%.`);
+    } else {
+      const matched = data.habits.find((h) => lower.includes(h.name.toLowerCase()));
+      if (matched && /\b(done|mark|complete|check|finish|ho gaya|thai gayu)\b/.test(lower)) {
+        toggleHabit(matched.id, todayISO());
+        pushAIMessage(`Marked "${matched.name}" for today and synced to Neon DB!`);
+      } else if (/\b(hi|hello|hey|namaste|kem cho|hola)\b/.test(lower)) {
+        pushAIMessage(
+          `Hey ${session?.user?.fullName?.split(' ')[0] || 'there'}! I understand English, Hindi, Hinglish, and Gujarati. Try saying "Set activity at 10" or tap a quick action below!`,
+          [
+            { label: 'Set activity at 10', kind: 'prompt', value: 'Set activity at 10', style: 'secondary' },
+            { label: 'My progress', kind: 'prompt', value: 'What is my progress?', style: 'secondary' },
+          ]
+        );
+      } else {
+        pushAIMessage(
+          'I can help manage your entire app! Try "Set activity at 10", "Remind me to drink water at 9 PM", "Create a 7 day reading challenge", "Delete habit Reading", or "What is my progress?"',
+          [
+            { label: 'Set activity at 10', kind: 'prompt', value: 'Set activity at 10', style: 'secondary' },
+            { label: 'My progress', kind: 'prompt', value: 'What is my progress?', style: 'secondary' },
+          ]
+        );
+      }
+    }
   };
 
   useEffect(() => {
@@ -1656,15 +2089,29 @@ export default function App() {
       setIsListening(false);
       return;
     }
+    try { wakeRecRef.current?.stop(); } catch { /* ignore */ }
+    stopSpeaking();
     try {
       const recognition = new SpeechRec();
       recognition.lang = 'en-US';
       recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
       recognition.onstart = () => setIsListening(true);
-      recognition.onend = () => setIsListening(false);
-      recognition.onerror = () => {
+      recognition.onend = () => {
         setIsListening(false);
-        showToast('Microphone unavailable or permission denied', 'warning');
+        if (voicePref.wakeEnabled) {
+          setTimeout(() => { try { wakeRecRef.current?.start(); } catch { /* ignore */ } }, 400);
+        }
+      };
+      recognition.onerror = (ev) => {
+        setIsListening(false);
+        const msg = ev?.error === 'not-allowed'
+          ? 'Microphone permission was blocked. Please allow mic access in your browser settings.'
+          : ev?.error === 'no-speech'
+          ? 'No speech detected. Tap the orb and speak clearly.'
+          : 'Microphone unavailable right now. You can type your command below instead.';
+        setMessages((prev) => [...prev, { id: 'a_err_' + Date.now(), role: 'assistant', text: msg, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }]);
+        showToast(msg, 'warning');
       };
       recognition.onresult = (event) => {
         const transcript = event.results?.[0]?.[0]?.transcript;
@@ -1674,6 +2121,7 @@ export default function App() {
       recognition.start();
     } catch {
       setIsListening(false);
+      showToast('Could not start microphone. Type your command below instead.', 'warning');
     }
   };
 
@@ -1716,6 +2164,23 @@ export default function App() {
 
   const activeChallenges = useMemo(() => (data.challenges || []).filter((c) => c.status !== 'completed'), [data.challenges]);
   const completedChallenges = useMemo(() => (data.challenges || []).filter((c) => c.status === 'completed'), [data.challenges]);
+  const totalChallengesCount = (data.challenges || []).length;
+  const challengeAvgPct = useMemo(() => {
+    const all = data.challenges || [];
+    if (all.length === 0) return 0;
+    const sum = all.reduce((acc, c) => {
+      const done = c.status === 'completed' ? Math.max(1, c.totalDays || 1) : (c.completedDates || []).length;
+      const pct = Math.min(100, Math.round((done / Math.max(1, c.totalDays || 1)) * 100));
+      return acc + pct;
+    }, 0);
+    return Math.round(sum / all.length);
+  }, [data.challenges]);
+  const combinedProgressPct = useMemo(() => {
+    if (totalChallengesCount === 0 && todayTotal === 0) return 0;
+    if (totalChallengesCount === 0) return todayPct;
+    if (todayTotal === 0) return challengeAvgPct;
+    return Math.round((todayPct + challengeAvgPct) / 2);
+  }, [todayPct, challengeAvgPct, totalChallengesCount, todayTotal]);
 
   const { topStreak, topStreakHabit, bestEver } = useMemo(() => {
     let ts = 0;
@@ -1799,6 +2264,17 @@ export default function App() {
       ? 'Halfway there. Keep your streak alive.'
       : 'Start with one small win right now.';
 
+  if (authChecking) {
+    return (
+      <div className={`min-h-screen flex items-center justify-center p-4 ${ui.shell}`}>
+        <div className={`rounded-3xl border px-8 py-6 flex items-center gap-3 shadow-xl ${ui.card}`}>
+          <div className="w-5 h-5 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin" />
+          <span className="text-sm font-bold">Connecting to Neon database...</span>
+        </div>
+      </div>
+    );
+  }
+
   if (!session) {
     return (
       <div className={`min-h-screen relative flex items-center justify-center p-4 overflow-hidden transition-colors duration-300 ${ui.shell}`}>
@@ -1833,98 +2309,230 @@ export default function App() {
 
           <div>
             <h2 className="text-2xl font-extrabold tracking-tight">
-              {authMode === 'register' ? 'Create your profile' : 'Welcome back'}
+              {authMode === 'register'
+                ? 'Create your profile'
+                : authMode === 'forgot'
+                ? 'Reset your password'
+                : 'Welcome back'}
             </h2>
             <p className={`text-xs mt-1 leading-relaxed ${ui.textMuted}`}>
               {authMode === 'register'
-                ? 'Register once to save your habits, challenges, and achievements securely to your Neon database profile.'
-                : 'Sign in to load your synced habits, streaks, and reminders across devices.'}
+                ? 'One unique email per account. All habits, challenges, and logs save strictly in Neon DB.'
+                : authMode === 'forgot'
+                ? 'Recover your account securely with a one-time 6-digit code stored in Neon DB.'
+                : 'Sign in to access your synced habits, challenges, and progress across mobile & PC.'}
             </p>
           </div>
 
-          <div className={`grid grid-cols-2 p-1 rounded-2xl border ${ui.cardSoft}`}>
-            <button
-              type="button"
-              onClick={() => { setAuthMode('register'); setAuthError(''); }}
-              className={`py-2 rounded-xl text-xs font-bold transition-all ${authMode === 'register' ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md' : ui.textMuted}`}
-            >
-              Register Profile
-            </button>
-            <button
-              type="button"
-              onClick={() => { setAuthMode('login'); setAuthError(''); }}
-              className={`py-2 rounded-xl text-xs font-bold transition-all ${authMode === 'login' ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md' : ui.textMuted}`}
-            >
-              Sign In
-            </button>
-          </div>
+          {authMode !== 'forgot' && (
+            <div className={`grid grid-cols-2 p-1 rounded-2xl border ${ui.cardSoft}`}>
+              <button
+                type="button"
+                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthNotice(''); }}
+                className={`py-2 rounded-xl text-xs font-bold transition-all ${authMode === 'login' ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md' : ui.textMuted}`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode('register'); setAuthError(''); setAuthNotice(''); }}
+                className={`py-2 rounded-xl text-xs font-bold transition-all ${authMode === 'register' ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md' : ui.textMuted}`}
+              >
+                Register Profile
+              </button>
+            </div>
+          )}
 
-          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
-            {authMode === 'register' && (
+          {authMode !== 'forgot' ? (
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              {authMode === 'register' && (
+                <div>
+                  <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Full Name</label>
+                  <div className="relative">
+                    <User className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+                    <input
+                      type="text"
+                      required
+                      value={authForm.fullName}
+                      onChange={(e) => setAuthForm((f) => ({ ...f, fullName: e.target.value }))}
+                      placeholder="e.g., Rahul Patel"
+                      className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div>
-                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Full Name</label>
+                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Email Address (Unique ID)</label>
                 <div className="relative">
-                  <User className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+                  <Mail className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
                   <input
-                    type="text"
+                    type="email"
                     required
-                    value={authForm.fullName}
-                    onChange={(e) => setAuthForm((f) => ({ ...f, fullName: e.target.value }))}
-                    placeholder="e.g., Rahul Patel"
+                    value={authForm.email}
+                    onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                    placeholder="you@example.com"
                     className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
                   />
                 </div>
               </div>
-            )}
 
-            <div>
-              <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Email Address</label>
-              <div className="relative">
-                <Mail className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className={`text-[11px] font-bold ${ui.textMuted}`}>Password</label>
+                  {authMode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => { setAuthMode('forgot'); setForgotStep(1); setResetCodeDisplay(''); setAuthError(''); setAuthNotice(''); }}
+                      className="text-[11px] font-bold text-indigo-400 hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={authForm.password}
+                    onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                    placeholder="Minimum 6 characters"
+                    className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                </div>
+              </div>
+
+              {authNotice && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
+                  {authNotice}
+                </div>
+              )}
+
+              {authError && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs font-semibold text-rose-400">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full h-11 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 text-white text-sm font-bold shadow-lg shadow-indigo-500/30 active:scale-[0.99] transition-all disabled:opacity-60"
+              >
+                {authBusy ? 'Connecting to Neon DB...' : authMode === 'register' ? 'Create Profile & Start Tracking' : 'Sign In to Cadence'}
+              </button>
+            </form>
+          ) : forgotStep === 1 ? (
+            <form onSubmit={handleForgotRequest} className="space-y-3.5">
+              <div>
+                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Registered Email Address</label>
+                <div className="relative">
+                  <Mail className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+                  <input
+                    type="email"
+                    required
+                    value={authForm.email}
+                    onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                    placeholder="you@example.com"
+                    className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                </div>
+              </div>
+              {authError && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs font-semibold text-rose-400">
+                  {authError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-sm font-bold shadow-lg disabled:opacity-60"
+              >
+                {authBusy ? 'Generating Code...' : 'Get One-Time Reset Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthNotice(''); }}
+                className={`w-full text-xs font-bold py-2 ${ui.textMuted} hover:underline`}
+              >
+                Back to Sign In
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleResetPassword} className="space-y-3.5">
+              {resetCodeDisplay && (
+                <div className="rounded-2xl bg-indigo-500/15 border border-indigo-400/40 px-4 py-3 text-center">
+                  <p className="text-[11px] font-semibold text-indigo-300">Your One-Time Reset Code (valid 15 min)</p>
+                  <p className="text-2xl font-extrabold tracking-[0.28em] text-indigo-400 mt-1">{resetCodeDisplay}</p>
+                  <p className={`text-[10px] mt-1 ${ui.textMuted}`}>No email server is configured, so your code is shown here.</p>
+                </div>
+              )}
+              <div>
+                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>6-Digit Reset Code</label>
                 <input
-                  type="email"
+                  type="text"
                   required
-                  value={authForm.email}
-                  onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
-                  placeholder="you@example.com"
-                  className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  value={resetForm.code}
+                  onChange={(e) => setResetForm((f) => ({ ...f, code: e.target.value }))}
+                  placeholder="Enter 6-digit code"
+                  className={`w-full h-11 px-4 rounded-xl border text-sm font-mono tracking-widest focus:outline-none ${ui.input}`}
                 />
               </div>
-            </div>
-
-            <div>
-              <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Password</label>
-              <div className="relative">
-                <Lock className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
+              <div>
+                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>New Password</label>
                 <input
                   type="password"
                   required
                   minLength={6}
-                  value={authForm.password}
-                  onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                  value={resetForm.newPassword}
+                  onChange={(e) => setResetForm((f) => ({ ...f, newPassword: e.target.value }))}
                   placeholder="Minimum 6 characters"
-                  className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
                 />
               </div>
-            </div>
-
-            {authError && (
-              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs font-semibold text-rose-400">
-                {authError}
+              <div>
+                <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Confirm New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={resetForm.confirmPassword}
+                  onChange={(e) => setResetForm((f) => ({ ...f, confirmPassword: e.target.value }))}
+                  placeholder="Re-enter new password"
+                  className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                />
               </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={authBusy}
-              className="w-full h-11 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 text-white text-sm font-bold shadow-lg shadow-indigo-500/30 active:scale-[0.99] transition-all disabled:opacity-60"
-            >
-              {authBusy ? 'Connecting...' : authMode === 'register' ? 'Create Profile & Start Tracking' : 'Sign In to Cadence'}
-            </button>
-          </form>
+              {authNotice && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
+                  {authNotice}
+                </div>
+              )}
+              {authError && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs font-semibold text-rose-400">
+                  {authError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full h-11 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-sm font-bold shadow-lg disabled:opacity-60"
+              >
+                {authBusy ? 'Resetting...' : 'Reset Password & Sign In'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setForgotStep(1); setAuthMode('login'); setAuthError(''); setAuthNotice(''); }}
+                className={`w-full text-xs font-bold py-2 ${ui.textMuted} hover:underline`}
+              >
+                Cancel & Back to Sign In
+              </button>
+            </form>
+          )}
 
           <p className={`text-[11px] text-center leading-relaxed ${ui.textMuted}`}>
-            Powered by <strong>Neon PostgreSQL</strong> via Netlify Functions when deployed (falls back to per-profile local storage in preview).
+            <strong>Neon PostgreSQL Only</strong> — Zero browser localStorage. Works live across phone & PC.
           </p>
         </div>
       </div>
@@ -2019,10 +2627,12 @@ export default function App() {
                 type="button"
                 onClick={() => pullFromCloud(false)}
                 title="Sync latest changes from Neon database"
-                className="text-[10px] font-semibold flex items-center gap-1 text-emerald-400 hover:underline"
+                className={`text-[10px] font-semibold flex items-center gap-1 hover:underline ${
+                  syncStatus === 'error' ? 'text-rose-400' : syncStatus === 'syncing' ? 'text-amber-400' : 'text-emerald-400'
+                }`}
               >
                 <Cloud className="w-3 h-3" />
-                {syncStatus === 'synced' ? 'Neon Synced' : syncStatus === 'syncing' ? 'Syncing...' : 'Local Mode'}
+                {syncStatus === 'synced' ? 'Neon DB Live' : syncStatus === 'syncing' ? 'Syncing...' : 'DB Offline'}
               </button>
               <button
                 onClick={handleLogout}
@@ -2061,11 +2671,34 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => pullFromCloud(false)}
+                aria-label="Sync with Neon DB"
+                title="Tap to refresh from Neon DB"
+                className={`lg:hidden h-9 px-2.5 rounded-full border flex items-center gap-1 text-[10px] font-bold ${ui.card} ${
+                  syncStatus === 'error' ? 'text-rose-400' : syncStatus === 'syncing' ? 'text-amber-400' : 'text-emerald-400'
+                }`}
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{syncStatus === 'synced' ? 'Synced' : syncStatus === 'syncing' ? '...' : 'Retry'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setTheme(isDark ? 'light' : 'dark')}
                 aria-label="Toggle theme"
                 className={`w-9 h-9 rounded-full border flex items-center justify-center ${ui.card} ${isDark ? 'text-amber-300' : 'text-indigo-600'}`}
               >
                 {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Sign out"
+                title={`Sign out (${session?.user?.email || ''})`}
+                className={`lg:hidden w-9 h-9 rounded-full border flex items-center justify-center text-rose-400 ${ui.card}`}
+              >
+                <LogOut className="w-4 h-4" />
               </button>
 
               <button
@@ -2233,6 +2866,86 @@ export default function App() {
                       <div className="mt-3">
                         <span className="text-3xl font-extrabold">{totalCheckInsRange}</span>
                         <p className={`text-[11px] mt-1 truncate ${ui.textMuted}`}>{activeDates.length} day window</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* DB Connection Warning Banner */}
+                {syncStatus === 'error' && (
+                  <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-rose-400">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{syncErrorMsg || 'Could not reach Neon database. Changes cannot sync until reconnected.'}</span>
+                    </div>
+                    <button onClick={() => pullFromCloud(false)} className="px-3 py-1 rounded-full bg-rose-500 text-white text-xs font-bold shrink-0">
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {/* Habits, Challenges & Combined Progress Breakdown */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div className={`rounded-3xl border p-5 flex flex-col justify-between gap-3 ${ui.card}`}>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className={`text-[11px] font-bold uppercase tracking-wider ${ui.textMuted}`}>Habits Progress</p>
+                        <p className="text-2xl font-extrabold mt-1">{todayPct}%</p>
+                      </div>
+                      <div className="w-10 h-10 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+                        <CheckSquare className="w-5 h-5" />
+                      </div>
+                    </div>
+                    <div>
+                      <div className={`h-2.5 rounded-full overflow-hidden ${isDark ? 'bg-white/10' : 'bg-slate-200'}`}>
+                        <div className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-500" style={{ width: `${todayPct}%` }} />
+                      </div>
+                      <div className="flex items-center justify-between mt-2 text-[11px]">
+                        <span className={ui.textMuted}>{todayDone} / {todayTotal} done today</span>
+                        <button onClick={() => setActiveTab('checklist')} className="font-bold text-emerald-400 hover:underline">Open</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className={`rounded-3xl border p-5 flex flex-col justify-between gap-3 ${ui.card}`}>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className={`text-[11px] font-bold uppercase tracking-wider ${ui.textMuted}`}>Challenges Progress</p>
+                        <p className="text-2xl font-extrabold mt-1">{challengeAvgPct}%</p>
+                      </div>
+                      <div className="w-10 h-10 rounded-2xl bg-violet-500/15 text-violet-400 flex items-center justify-center">
+                        <Flag className="w-5 h-5" />
+                      </div>
+                    </div>
+                    <div>
+                      <div className={`h-2.5 rounded-full overflow-hidden ${isDark ? 'bg-white/10' : 'bg-slate-200'}`}>
+                        <div className="h-full rounded-full bg-gradient-to-r from-violet-500 to-fuchsia-400 transition-all duration-500" style={{ width: `${challengeAvgPct}%` }} />
+                      </div>
+                      <div className="flex items-center justify-between mt-2 text-[11px]">
+                        <span className={ui.textMuted}>{completedChallenges.length} / {totalChallengesCount} trophies ({activeChallenges.length} active)</span>
+                        <button onClick={() => setActiveTab('challenges')} className="font-bold text-violet-400 hover:underline">Open</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className={`rounded-3xl border p-5 flex flex-col justify-between gap-3 sm:col-span-2 lg:col-span-1 ${ui.card}`}>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className={`text-[11px] font-bold uppercase tracking-wider ${ui.textMuted}`}>Combined Overall</p>
+                        <p className="text-2xl font-extrabold mt-1">{combinedProgressPct}%</p>
+                      </div>
+                      <div className="w-10 h-10 rounded-2xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center">
+                        <Trophy className="w-5 h-5" />
+                      </div>
+                    </div>
+                    <div>
+                      <div className={`h-2.5 rounded-full overflow-hidden flex ${isDark ? 'bg-white/10' : 'bg-slate-200'}`}>
+                        <div className="h-full bg-emerald-400 transition-all duration-500" style={{ width: `${Math.round(todayPct / 2)}%` }} title={`Habits: ${todayPct}%`} />
+                        <div className="h-full bg-violet-500 transition-all duration-500" style={{ width: `${Math.round(challengeAvgPct / 2)}%` }} title={`Challenges: ${challengeAvgPct}%`} />
+                      </div>
+                      <div className="flex items-center justify-between mt-2 text-[11px]">
+                        <span className={ui.textMuted}>Habits + Challenges score</span>
+                        <button onClick={() => setActiveTab('achievements')} className="font-bold text-indigo-400 hover:underline">Trophies</button>
                       </div>
                     </div>
                   </div>
@@ -2440,7 +3153,7 @@ export default function App() {
                         Browser & Phone Notification Center
                       </h3>
                       <p className={`text-xs mt-1 leading-relaxed ${ui.textMuted}`}>
-                        Because Cadence runs without a backend server, browser alerts trigger while the app is open. For <strong>guaranteed phone lock-screen notifications</strong> even when the app is closed, tap <strong>Add to Google Calendar</strong> on any habit or challenge below!
+                        All reminders are saved as <strong>default in-app alerts directly in Neon DB</strong> — no Google Calendar or Google Alerts redirect needed. Enable browser notifications below for live pop-up alerts across devices.
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -3016,240 +3729,240 @@ export default function App() {
         </nav>
       </div>
 
-      {/* Redesigned AI Voice Studio (Aurora Orb UI + Custom Wake Command) */}
+      {/* Modern Glassmorphic AI Assistant & Interactive Chat UI */}
       {aiOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/70 backdrop-blur-xl"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-5 bg-black/65 backdrop-blur-lg"
           onClick={() => { stopSpeaking(); setAiOpen(false); }}
         >
           <div
-            className={`w-full max-w-lg max-h-[90vh] rounded-[32px] border flex flex-col overflow-hidden shadow-[0_30px_90px_-20px_rgba(99,102,241,0.45)] relative ${
-              isDark ? 'bg-[#090c16]/95 border-white/10 text-slate-100' : 'bg-white/95 border-slate-200/80 text-slate-900'
+            className={`w-full sm:max-w-[460px] h-[88vh] sm:h-[680px] sm:max-h-[90vh] rounded-t-[30px] sm:rounded-[30px] border flex flex-col overflow-hidden shadow-[0_32px_90px_-18px_rgba(99,102,241,0.55)] relative ${
+              isDark ? 'bg-[#0a0d18]/95 border-white/10 text-slate-100' : 'bg-white/95 border-slate-200 text-slate-900'
             }`}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Ambient studio aura */}
-            <div className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-60 rounded-full blur-[90px] bg-gradient-to-r from-indigo-500/35 via-fuchsia-500/30 to-emerald-400/25" />
+            {/* Subtle glowing top aura */}
+            <div className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-72 h-44 rounded-full blur-[80px] bg-gradient-to-r from-indigo-500/35 via-violet-500/30 to-fuchsia-500/25" />
 
-            {/* Studio Header */}
-            <div className="relative z-10 px-6 pt-5 pb-2 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className={`w-2 h-2 rounded-full ${isListening ? 'bg-rose-400 animate-ping' : isSpeaking ? 'bg-emerald-400 animate-pulse' : voicePref.wakeEnabled ? 'bg-indigo-400 animate-pulse' : 'bg-slate-400'}`} />
-                <span className={`text-[11px] font-bold uppercase tracking-widest ${ui.textMuted}`}>
-                  {isListening ? 'Listening...' : isSpeaking ? 'Speaking reply...' : voicePref.wakeEnabled ? `Wake: "${voicePref.wakePhrase}"` : 'AI Voice Studio'}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowWakeSettings((v) => !v)}
-                  className={`px-3 py-1 rounded-full text-[11px] font-bold border transition-all ${
-                    showWakeSettings ? 'bg-indigo-600 text-white border-indigo-500' : `${ui.cardSoft} ${ui.textMuted}`
-                  }`}
-                >
-                  Settings
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { stopSpeaking(); setAiOpen(false); }}
-                  className={`w-8 h-8 rounded-full flex items-center justify-center ${ui.cardSoft} ${ui.textMuted} hover:text-white`}
-                  aria-label="Close AI Studio"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Centerpiece Animated Voice Orb */}
-            <div className="relative z-10 px-6 py-4 flex flex-col items-center justify-center">
-              <button
-                type="button"
-                onClick={toggleVoiceListen}
-                className="group relative flex items-center justify-center w-28 h-28 rounded-full focus:outline-none"
-                title="Tap to speak command"
-              >
-                <span
-                  className={`absolute inset-0 rounded-full blur-xl transition-all duration-500 ${
-                    isListening
-                      ? 'bg-gradient-to-tr from-rose-500 via-fuchsia-500 to-indigo-500 opacity-80 scale-115 animate-pulse'
-                      : isSpeaking
-                      ? 'bg-gradient-to-tr from-emerald-400 via-cyan-400 to-indigo-500 opacity-80 scale-110 animate-pulse'
-                      : 'bg-gradient-to-tr from-indigo-500 via-violet-500 to-fuchsia-500 opacity-50 group-hover:opacity-75 group-hover:scale-105'
-                  }`}
-                />
-                <span
-                  className={`relative w-24 h-24 rounded-full flex flex-col items-center justify-center border border-white/25 shadow-2xl transition-transform duration-200 active:scale-95 ${
-                    isListening
-                      ? 'bg-gradient-to-br from-rose-500 via-fuchsia-600 to-indigo-600'
-                      : isSpeaking
-                      ? 'bg-gradient-to-br from-emerald-500 via-teal-500 to-indigo-600'
-                      : 'bg-gradient-to-br from-indigo-600 via-violet-600 to-fuchsia-600'
-                  }`}
-                >
-                  {isSpeaking ? (
-                    <div className="flex items-end gap-1 h-7">
-                      <span className="w-1.5 h-3 bg-white rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                      <span className="w-1.5 h-6 bg-white rounded-full animate-bounce" style={{ animationDelay: '120ms' }} />
-                      <span className="w-1.5 h-4 bg-white rounded-full animate-bounce" style={{ animationDelay: '240ms' }} />
-                      <span className="w-1.5 h-7 bg-white rounded-full animate-bounce" style={{ animationDelay: '90ms' }} />
-                      <span className="w-1.5 h-3 bg-white rounded-full animate-bounce" style={{ animationDelay: '180ms' }} />
-                    </div>
-                  ) : isListening ? (
-                    <MicOff className="w-8 h-8 text-white" />
-                  ) : (
-                    <Mic className="w-8 h-8 text-white" />
-                  )}
-                </span>
-              </button>
-
-              <p className="mt-3 text-sm font-extrabold tracking-tight text-center">
-                {isListening
-                  ? 'Go ahead, I’m listening...'
-                  : isSpeaking
-                  ? 'Speaking your answer...'
-                  : `Tap the orb or say "${voicePref.wakePhrase}"`}
-              </p>
-
-              {/* Inline Voice Gender + Wake Word Toggle Pills */}
-              <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                <div className={`inline-flex p-0.5 rounded-full border ${ui.cardSoft}`}>
-                  <button
-                    type="button"
-                    onClick={() => setVoicePref((p) => ({ ...p, gender: 'female' }))}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${voicePref.gender === 'female' ? 'bg-fuchsia-600 text-white shadow-sm' : ui.textMuted}`}
-                  >
-                    ♀ Female
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVoicePref((p) => ({ ...p, gender: 'male' }))}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${voicePref.gender === 'male' ? 'bg-indigo-600 text-white shadow-sm' : ui.textMuted}`}
-                  >
-                    ♂ Male
-                  </button>
+            {/* Modern Header */}
+            <div className={`relative z-10 px-4 sm:px-5 py-3.5 border-b flex items-center justify-between gap-2 ${isDark ? 'border-white/[0.07] bg-white/[0.02]' : 'border-slate-200/80 bg-slate-50/70'}`}>
+              <div className="flex items-center gap-3 min-w-0">
+                <div className={`relative w-10 h-10 rounded-2xl flex items-center justify-center text-white shadow-lg shrink-0 ${
+                  isListening
+                    ? 'bg-gradient-to-br from-rose-500 to-fuchsia-600 animate-pulse'
+                    : isSpeaking
+                    ? 'bg-gradient-to-br from-emerald-500 to-cyan-500'
+                    : 'bg-gradient-to-br from-indigo-500 via-violet-600 to-fuchsia-500'
+                }`}>
+                  <Sparkles className="w-5 h-5" />
+                  <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 ${isDark ? 'border-[#0a0d18]' : 'border-white'} ${
+                    isListening ? 'bg-rose-400' : isSpeaking ? 'bg-emerald-400' : 'bg-emerald-400'
+                  }`} />
                 </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-sm font-extrabold tracking-tight truncate">Cadence AI</h3>
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-400">LIVE</span>
+                  </div>
+                  <p className={`text-[11px] truncate ${ui.textMuted}`}>
+                    {isListening
+                      ? 'Listening to your voice...'
+                      : isSpeaking
+                      ? 'Speaking reply...'
+                      : pendingAIFlow
+                      ? 'Waiting for your answer...'
+                      : 'Understands any language'}
+                  </p>
+                </div>
+              </div>
 
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
                     if (isSpeaking) stopSpeaking();
                     setVoicePref((p) => ({ ...p, autoSpeak: !p.autoSpeak }));
                   }}
-                  className={`px-3 py-1 rounded-full border text-[11px] font-bold flex items-center gap-1 ${ui.cardSoft}`}
+                  title={voicePref.autoSpeak ? 'Mute AI voice' : 'Unmute AI voice'}
+                  className={`w-8 h-8 rounded-xl border flex items-center justify-center transition-all ${ui.cardSoft}`}
                 >
-                  {voicePref.autoSpeak ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
-                  <span>{voicePref.autoSpeak ? 'Auto-Read On' : 'Muted'}</span>
+                  {voicePref.autoSpeak ? <Volume2 className="w-4 h-4 text-emerald-400" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
                 </button>
-
                 <button
                   type="button"
-                  onClick={() => setVoicePref((p) => ({ ...p, wakeEnabled: !p.wakeEnabled }))}
-                  className={`px-3 py-1 rounded-full border text-[11px] font-bold flex items-center gap-1.5 transition-all ${
-                    voicePref.wakeEnabled
-                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-400/35'
-                      : `${ui.cardSoft} ${ui.textMuted}`
+                  onClick={() => setShowWakeSettings((v) => !v)}
+                  title="Voice & wake word settings"
+                  className={`w-8 h-8 rounded-xl border flex items-center justify-center transition-all ${
+                    showWakeSettings ? 'bg-indigo-600 text-white border-indigo-500' : `${ui.cardSoft} ${ui.textMuted}`
                   }`}
                 >
-                  <span className={`w-1.5 h-1.5 rounded-full ${voicePref.wakeEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`} />
-                  <span>{voicePref.wakeEnabled ? 'Hands-Free ON' : 'Hands-Free OFF'}</span>
+                  <Sliders className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { stopSpeaking(); setAiOpen(false); }}
+                  aria-label="Close AI Chat"
+                  className={`w-8 h-8 rounded-xl border flex items-center justify-center ${ui.cardSoft} ${ui.textMuted} hover:text-rose-400`}
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-
-              {/* Customizable Wake Command Drawer */}
-              {showWakeSettings && (
-                <div className={`mt-3 w-full rounded-2xl border p-3.5 space-y-2 ${ui.cardSoft}`}>
-                  <div className="flex items-center justify-between">
-                    <label className="text-[11px] font-bold">Custom Wake Command</label>
-                    <span className={`text-[10px] ${ui.textMuted}`}>Default: hey cadence</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={wakeDraft}
-                      onChange={(e) => setWakeDraft(e.target.value)}
-                      placeholder="e.g., hey cadence"
-                      className={`flex-1 h-9 px-3 rounded-xl border text-xs font-semibold focus:outline-none ${ui.input}`}
-                    />
-                    <button
-                      type="button"
-                      onClick={saveWakePhrase}
-                      className="h-9 px-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold"
-                    >
-                      Save
-                    </button>
-                  </div>
-                  <p className={`text-[10px] leading-relaxed ${ui.textMuted}`}>
-                    Turn <strong>Hands-Free ON</strong> and say <strong>"{voicePref.wakePhrase}"</strong> (or <strong>"{voicePref.wakePhrase} create a 7 day water challenge"</strong>) to activate AI directly and hear the reply aloud.
-                    {wakeStatus === 'error' && ' (Mic blocked or unsupported in this browser.)'}
-                  </p>
-                </div>
-              )}
             </div>
 
-            {/* Latest Transcript & Stream */}
-            <div className={`relative z-10 flex-1 overflow-y-auto px-5 py-3 space-y-2.5 border-t ${ui.border}`}>
-              {messages.map((m) => (
-                <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                  <div
-                    className={`max-w-[86%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed ${
-                      m.role === 'user'
-                        ? 'bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-sm'
-                        : isDark
-                        ? 'bg-white/[0.06] border border-white/10 text-slate-100'
-                        : 'bg-slate-100 border border-slate-200/80 text-slate-800'
+            {/* Collapsible Voice & Wake Settings Drawer */}
+            {showWakeSettings && (
+              <div className={`relative z-10 px-4 py-3 border-b space-y-2.5 ${isDark ? 'bg-white/[0.03] border-white/[0.07]' : 'bg-indigo-50/50 border-slate-200'}`}>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className={`inline-flex p-0.5 rounded-full border ${ui.cardSoft}`}>
+                    <button
+                      type="button"
+                      onClick={() => setVoicePref((p) => ({ ...p, gender: 'female' }))}
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${voicePref.gender === 'female' ? 'bg-fuchsia-600 text-white' : ui.textMuted}`}
+                    >
+                      ♀ Female
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVoicePref((p) => ({ ...p, gender: 'male' }))}
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${voicePref.gender === 'male' ? 'bg-indigo-600 text-white' : ui.textMuted}`}
+                    >
+                      ♂ Male
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVoicePref((p) => ({ ...p, wakeEnabled: !p.wakeEnabled }))}
+                    className={`px-3 py-1 rounded-full border text-[11px] font-bold flex items-center gap-1.5 ${
+                      voicePref.wakeEnabled ? 'bg-emerald-500/15 text-emerald-400 border-emerald-400/35' : `${ui.cardSoft} ${ui.textMuted}`
                     }`}
                   >
-                    <p>{m.text}</p>
-                    <div className="mt-1 flex items-center justify-between gap-3 text-[9px] opacity-70">
-                      <span>{m.time}</span>
-                      {m.role === 'assistant' && (
-                        <button
-                          type="button"
-                          onClick={() => speakText(m.text)}
-                          className="hover:opacity-100 font-bold flex items-center gap-0.5"
-                        >
-                          <Volume2 className="w-3 h-3" /> Read aloud
-                        </button>
-                      )}
+                    <span className={`w-1.5 h-1.5 rounded-full ${voicePref.wakeEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`} />
+                    {voicePref.wakeEnabled ? 'Hands-Free ON' : 'Hands-Free OFF'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={wakeDraft}
+                    onChange={(e) => setWakeDraft(e.target.value)}
+                    placeholder="Wake word (e.g., hey cadence)"
+                    className={`flex-1 h-8 px-3 rounded-xl border text-xs font-semibold focus:outline-none ${ui.input}`}
+                  />
+                  <button type="button" onClick={saveWakePhrase} className="h-8 px-3 rounded-xl bg-indigo-600 text-white text-[11px] font-bold">
+                    Save
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Chat Conversation Stream */}
+            <div className="relative z-10 flex-1 overflow-y-auto px-4 py-4 space-y-3">
+              {messages.map((m) => (
+                <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+                  <div className={`flex items-end gap-2 max-w-[90%] ${m.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
+                    {m.role === 'assistant' && (
+                      <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shrink-0 mb-1 shadow-sm">
+                        <Bot className="w-3.5 h-3.5" />
+                      </div>
+                    )}
+                    <div
+                      className={`rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed shadow-sm ${
+                        m.role === 'user'
+                          ? 'bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 text-white rounded-br-md'
+                          : isDark
+                          ? 'bg-white/[0.07] border border-white/10 text-slate-100 rounded-bl-md'
+                          : 'bg-slate-100 border border-slate-200/80 text-slate-800 rounded-bl-md'
+                      }`}
+                    >
+                      <p>{m.text}</p>
+                      <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] opacity-65">
+                        <span>{m.time}</span>
+                        {m.role === 'assistant' && (
+                          <button
+                            type="button"
+                            onClick={() => speakText(m.text)}
+                            className="hover:opacity-100 font-bold flex items-center gap-0.5"
+                          >
+                            <Volume2 className="w-3 h-3" /> Listen
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
+
+                  {/* Interactive Inline Action Buttons (AM/PM, Confirm & Save, Cancel, etc.) */}
+                  {Array.isArray(m.actions) && m.actions.length > 0 && (
+                    <div className="mt-2 ml-8 flex flex-wrap gap-1.5 max-w-[85%]">
+                      {m.actions.map((act, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleAIActionClick(act)}
+                          className={`px-3 py-1.5 rounded-full text-[11px] font-bold transition-all active:scale-95 ${
+                            act.style === 'primary'
+                              ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-md shadow-emerald-500/25'
+                              : act.style === 'ghost'
+                              ? `${ui.textMuted} border ${ui.border} hover:text-rose-400`
+                              : 'bg-indigo-500/15 text-indigo-400 border border-indigo-400/35 hover:bg-indigo-500/25'
+                          }`}
+                        >
+                          {act.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
               <div ref={chatEndRef} />
             </div>
 
-            {/* Quick Action Chips */}
-            <div className="relative z-10 px-4 pt-2.5 flex gap-1.5 overflow-x-auto pb-1">
+            {/* Quick Suggestion Chips */}
+            <div className={`relative z-10 px-4 pt-2 pb-1 flex gap-1.5 overflow-x-auto border-t ${isDark ? 'border-white/[0.06]' : 'border-slate-200/70'}`}>
               {[
-                'Create a 7 day water challenge',
+                'Set activity at 10',
+                'My progress',
+                'Create 7 day water challenge',
                 'Remind me at 20:30',
-                'What is my progress?',
-                'Show achievements',
+                'Sync DB',
               ].map((chip) => (
                 <button
                   key={chip}
                   type="button"
                   onClick={() => processAICommand(chip)}
-                  className={`shrink-0 px-3 py-1.5 rounded-full text-[11px] font-semibold border transition-all hover:border-indigo-400 ${ui.cardSoft}`}
+                  className={`shrink-0 px-3 py-1.5 rounded-full text-[11px] font-semibold border transition-all hover:border-indigo-400 hover:text-indigo-400 ${ui.cardSoft}`}
                 >
                   {chip}
                 </button>
               ))}
             </div>
 
-            {/* Clean Command Input */}
-            <form onSubmit={handleSendAI} className="relative z-10 p-4 flex items-center gap-2">
+            {/* Floating Modern Pill Composer */}
+            <form onSubmit={handleSendAI} className="relative z-10 p-3 sm:p-4 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleVoiceListen}
+                aria-label="Speak command"
+                className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition-all active:scale-95 shadow-md ${
+                  isListening
+                    ? 'bg-rose-500 text-white ring-4 ring-rose-500/30 animate-pulse'
+                    : isDark
+                    ? 'bg-white/10 text-indigo-300 hover:bg-white/15 border border-white/10'
+                    : 'bg-slate-100 text-indigo-600 hover:bg-slate-200 border border-slate-200'
+                }`}
+              >
+                {isListening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              </button>
               <input
                 type="text"
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
-                placeholder={`Type a command or say "${voicePref.wakePhrase}"...`}
-                className={`flex-1 h-11 px-4 rounded-full border text-xs font-medium focus:outline-none ${ui.input}`}
+                placeholder={pendingAIFlow ? 'Reply here or tap a button above...' : 'Ask in any language (e.g., "Set activity at 10")...'}
+                className={`flex-1 h-11 px-4 rounded-full border text-xs sm:text-sm font-medium focus:outline-none focus:border-indigo-500 ${ui.input}`}
               />
               <button
                 type="submit"
-                className="w-11 h-11 rounded-full bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 text-white flex items-center justify-center shrink-0 shadow-lg active:scale-95 transition-transform"
                 aria-label="Send command"
+                className="w-11 h-11 rounded-full bg-gradient-to-r from-indigo-600 via-violet-600 to-fuchsia-600 text-white flex items-center justify-center shrink-0 shadow-lg shadow-indigo-500/30 active:scale-95 transition-transform"
               >
                 <Send className="w-4 h-4" />
               </button>
