@@ -374,6 +374,31 @@ export default async function handler(req, res) {
       return send(req, res, 401, { error: 'Unauthorized. Please sign in.' });
     }
 
+    // 5b. Change password for logged-in user (verifies current password, updates hash, keeps current device signed in)
+    if (req.method === 'POST' && action === 'change-password') {
+      const { currentPassword, newPassword } = parseBody(req);
+      if (!currentPassword || !newPassword) {
+        return send(req, res, 400, { error: 'Current password and new password are required.' });
+      }
+      if (String(newPassword).length < 6) {
+        return send(req, res, 400, { error: 'New password must be at least 6 characters.' });
+      }
+      const rows = await sql`SELECT id, password_hash FROM users WHERE id = ${user.id} LIMIT 1`;
+      if (!rows[0] || !verifySecret(currentPassword, rows[0].password_hash)) {
+        return send(req, res, 401, { error: 'Current password is incorrect.' });
+      }
+      const newHash = hashSecret(newPassword);
+      await sql`UPDATE users SET password_hash = ${newHash} WHERE id = ${user.id}`;
+      await sql`DELETE FROM sessions WHERE user_id = ${user.id}`;
+      const token = generateToken();
+      await sql`
+        INSERT INTO sessions (token, user_id, expires_at)
+        VALUES (${token}, ${user.id}, NOW() + INTERVAL '30 days')
+      `;
+      setSessionCookie(req, res, token);
+      return send(req, res, 200, { ok: true, token, message: 'Password changed successfully.' });
+    }
+
     // 6. Check current session & load user data on reload (no localStorage needed!)
     if (req.method === 'GET' && action === 'me') {
       const rows = await sql`SELECT payload, updated_at FROM user_data WHERE user_id = ${user.id} LIMIT 1`;

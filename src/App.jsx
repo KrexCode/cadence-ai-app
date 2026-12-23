@@ -47,6 +47,9 @@ import {
   Cloud,
   Lock,
   Mail,
+  Eye,
+  EyeOff,
+  KeyRound,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -63,7 +66,10 @@ import {
 
 // All user profiles, habits, challenges, logs, and preferences are stored strictly in Neon PostgreSQL (zero localStorage).
 // On Vercel, vercel.json rewrites /.netlify/functions/api -> /api/cadence automatically so both Vercel & Netlify work.
-const API_BASE = '/.netlify/functions/api';
+const API_BASE =
+  typeof window !== 'undefined' && window.location.hostname.includes('netlify.app')
+    ? '/.netlify/functions/api'
+    : '/api/cadence';
 
 function getAuthHeaders(token) {
   const headers = { 'Content-Type': 'application/json' };
@@ -526,6 +532,17 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [showAuthPassword, setShowAuthPassword] = useState(false);
+  const [showResetNewPwd, setShowResetNewPwd] = useState(false);
+  const [showResetConfirmPwd, setShowResetConfirmPwd] = useState(false);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [changePwdForm, setChangePwdForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [changePwdError, setChangePwdError] = useState('');
+  const [changePwdSuccess, setChangePwdSuccess] = useState('');
+  const [changePwdBusy, setChangePwdBusy] = useState(false);
+  const [showCurPwd, setShowCurPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [showConfirmPwd, setShowConfirmPwd] = useState(false);
   const [syncStatus, setSyncStatus] = useState('syncing'); // 'synced' | 'syncing' | 'error'
   const [syncErrorMsg, setSyncErrorMsg] = useState('');
   const hasLoadedCloudRef = useRef(false);
@@ -939,6 +956,54 @@ export default function App() {
       setAuthError('Could not reach database server.');
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    setChangePwdError('');
+    setChangePwdSuccess('');
+    const { currentPassword, newPassword, confirmPassword } = changePwdForm;
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      setChangePwdError('Please fill in all three password fields.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setChangePwdError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setChangePwdError('New passwords do not match.');
+      return;
+    }
+    setChangePwdBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}?action=change-password`, {
+        method: 'POST',
+        headers: getAuthHeaders(session?.token),
+        credentials: 'include',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setChangePwdError(json.error || 'Could not change password.');
+        setChangePwdBusy(false);
+        return;
+      }
+      if (json.token) {
+        setSession((prev) => (prev ? { ...prev, token: json.token } : prev));
+      }
+      setChangePwdSuccess('Password updated! Other devices were signed out for security.');
+      setChangePwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      showToast('Password changed successfully!', 'success');
+      setTimeout(() => {
+        setChangePwdOpen(false);
+        setChangePwdSuccess('');
+      }, 1200);
+    } catch {
+      setChangePwdError('Could not connect to database server.');
+    } finally {
+      setChangePwdBusy(false);
     }
   };
 
@@ -2393,14 +2458,22 @@ export default function App() {
                 <div className="relative">
                   <Lock className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`} />
                   <input
-                    type="password"
+                    type={showAuthPassword ? 'text' : 'password'}
                     required
                     minLength={6}
                     value={authForm.password}
                     onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
                     placeholder="Minimum 6 characters"
-                    className={`w-full h-11 pl-10 pr-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                    className={`w-full h-11 pl-10 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
                   />
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthPassword((v) => !v)}
+                    aria-label={showAuthPassword ? 'Hide password' : 'Show password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showAuthPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
 
@@ -2482,27 +2555,47 @@ export default function App() {
               </div>
               <div>
                 <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>New Password</label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={resetForm.newPassword}
-                  onChange={(e) => setResetForm((f) => ({ ...f, newPassword: e.target.value }))}
-                  placeholder="Minimum 6 characters"
-                  className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
-                />
+                <div className="relative">
+                  <input
+                    type={showResetNewPwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={resetForm.newPassword}
+                    onChange={(e) => setResetForm((f) => ({ ...f, newPassword: e.target.value }))}
+                    placeholder="Minimum 6 characters"
+                    className={`w-full h-11 pl-4 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetNewPwd((v) => !v)}
+                    aria-label={showResetNewPwd ? 'Hide password' : 'Show password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showResetNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className={`block text-[11px] font-bold mb-1.5 ${ui.textMuted}`}>Confirm New Password</label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={resetForm.confirmPassword}
-                  onChange={(e) => setResetForm((f) => ({ ...f, confirmPassword: e.target.value }))}
-                  placeholder="Re-enter new password"
-                  className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none ${ui.input}`}
-                />
+                <div className="relative">
+                  <input
+                    type={showResetConfirmPwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={resetForm.confirmPassword}
+                    onChange={(e) => setResetForm((f) => ({ ...f, confirmPassword: e.target.value }))}
+                    placeholder="Re-enter new password"
+                    className={`w-full h-11 pl-4 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetConfirmPwd((v) => !v)}
+                    aria-label={showResetConfirmPwd ? 'Hide password' : 'Show password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showResetConfirmPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               {authNotice && (
                 <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
@@ -2634,12 +2727,23 @@ export default function App() {
                 <Cloud className="w-3 h-3" />
                 {syncStatus === 'synced' ? 'Neon DB Live' : syncStatus === 'syncing' ? 'Syncing...' : 'DB Offline'}
               </button>
-              <button
-                onClick={handleLogout}
-                className={`text-[10px] font-bold flex items-center gap-1 ${ui.textMuted} hover:text-rose-400`}
-              >
-                <LogOut className="w-3 h-3" /> Sign Out
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setChangePwdError(''); setChangePwdSuccess(''); setChangePwdOpen(true); }}
+                  title="Change password"
+                  className={`text-[10px] font-bold flex items-center gap-1 ${ui.textMuted} hover:text-indigo-400`}
+                >
+                  <KeyRound className="w-3 h-3" /> Password
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className={`text-[10px] font-bold flex items-center gap-1 ${ui.textMuted} hover:text-rose-400`}
+                >
+                  <LogOut className="w-3 h-3" /> Out
+                </button>
+              </div>
             </div>
           </div>
         </aside>
@@ -2689,6 +2793,16 @@ export default function App() {
                 className={`w-9 h-9 rounded-full border flex items-center justify-center ${ui.card} ${isDark ? 'text-amber-300' : 'text-indigo-600'}`}
               >
                 {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => { setChangePwdError(''); setChangePwdSuccess(''); setChangePwdOpen(true); }}
+                aria-label="Change password"
+                title="Change password"
+                className={`lg:hidden w-9 h-9 rounded-full border flex items-center justify-center text-indigo-400 ${ui.card}`}
+              >
+                <KeyRound className="w-4 h-4" />
               </button>
 
               <button
@@ -3966,6 +4080,130 @@ export default function App() {
               >
                 <Send className="w-4 h-4" />
               </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Change Password Modal */}
+      {changePwdOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-md"
+          onClick={() => setChangePwdOpen(false)}
+        >
+          <div
+            className={`w-full max-w-md rounded-3xl border overflow-hidden shadow-2xl ${ui.card}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={`px-6 py-4 border-b flex items-center justify-between ${ui.border}`}>
+              <h3 className="text-base font-extrabold flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                Change Password
+              </h3>
+              <button
+                type="button"
+                onClick={() => setChangePwdOpen(false)}
+                className={`p-1.5 rounded-full ${ui.textMuted} hover:text-rose-400`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleChangePassword} className="p-6 space-y-4">
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${ui.textMuted}`}>Current Password</label>
+                <div className="relative">
+                  <input
+                    type={showCurPwd ? 'text' : 'password'}
+                    required
+                    value={changePwdForm.currentPassword}
+                    onChange={(e) => setChangePwdForm((f) => ({ ...f, currentPassword: e.target.value }))}
+                    placeholder="Enter current password"
+                    className={`w-full h-11 pl-4 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurPwd((v) => !v)}
+                    aria-label={showCurPwd ? 'Hide current password' : 'Show current password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showCurPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${ui.textMuted}`}>New Password</label>
+                <div className="relative">
+                  <input
+                    type={showNewPwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={changePwdForm.newPassword}
+                    onChange={(e) => setChangePwdForm((f) => ({ ...f, newPassword: e.target.value }))}
+                    placeholder="Minimum 6 characters"
+                    className={`w-full h-11 pl-4 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPwd((v) => !v)}
+                    aria-label={showNewPwd ? 'Hide new password' : 'Show new password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${ui.textMuted}`}>Confirm New Password</label>
+                <div className="relative">
+                  <input
+                    type={showConfirmPwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={changePwdForm.confirmPassword}
+                    onChange={(e) => setChangePwdForm((f) => ({ ...f, confirmPassword: e.target.value }))}
+                    placeholder="Re-enter new password"
+                    className={`w-full h-11 pl-4 pr-11 rounded-xl border text-sm focus:outline-none ${ui.input}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPwd((v) => !v)}
+                    aria-label={showConfirmPwd ? 'Hide confirm password' : 'Show confirm password'}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 p-1 ${ui.textMuted} hover:text-indigo-400`}
+                  >
+                    {showConfirmPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {changePwdSuccess && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs font-semibold text-emerald-400">
+                  {changePwdSuccess}
+                </div>
+              )}
+              {changePwdError && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs font-semibold text-rose-400">
+                  {changePwdError}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setChangePwdOpen(false)}
+                  className={`flex-1 h-11 rounded-xl border text-xs font-bold ${ui.cardSoft}`}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={changePwdBusy}
+                  className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold shadow-lg disabled:opacity-60"
+                >
+                  {changePwdBusy ? 'Updating...' : 'Update Password'}
+                </button>
+              </div>
             </form>
           </div>
         </div>

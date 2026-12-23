@@ -1,6 +1,5 @@
 {
   "rewrites": [
-    { "source": "/.netlify/functions/api", "destination": "/api/cadence" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
