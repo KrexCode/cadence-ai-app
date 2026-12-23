@@ -5,7 +5,7 @@
 import { neon } from '@neondatabase/serverless';
 import crypto from 'node:crypto';
 
-const dbUrl = process.env.DATABASE_URL || process.env.NETLIFY_DATABASE_URL;
+const dbUrl = process.env.DATABASE_URL || process.env.NETLIFY_DATABASE_URL || process.env.NEON_DATABASE_URL;
 const sql = dbUrl ? neon(dbUrl) : null;
 
 const JSON_HEADERS = {

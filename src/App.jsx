@@ -602,6 +602,9 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [syncStatus, setSyncStatus] = useState('local'); // 'synced' | 'syncing' | 'local'
+  const hasLoadedCloudRef = useRef(false);
+  const skipNextSaveRef = useRef(false);
+  const lastLocalEditRef = useRef(0);
   const [data, setData] = useState(() => {
     const s = loadAuthSession();
     return s?.user?.email ? loadUserLocalData(s.user.email) : createSampleData();
@@ -689,7 +692,65 @@ export default function App() {
 
   const isDark = theme === 'dark';
 
-  // Persist user data locally per-profile & sync to Neon via Netlify Function when connected
+  // Pull latest data from Neon PostgreSQL for cross-device sync
+  const pullFromCloud = async (silent = false) => {
+    if (!session?.token || session.mode !== 'neon') return;
+    // Skip background poll if user edited locally in the last 1.8s so we don't clobber in-flight saves
+    if (silent && Date.now() - lastLocalEditRef.current < 1800) return;
+    try {
+      if (!silent) setSyncStatus('syncing');
+      const res = await fetch(`${API_BASE}?action=data&t=${Date.now()}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${session.token}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        if (!silent) setSyncStatus('local');
+        return;
+      }
+      const json = await res.json();
+      if (json?.data && typeof json.data === 'object' && Array.isArray(json.data.habits)) {
+        skipNextSaveRef.current = true;
+        setData(json.data);
+        try {
+          localStorage.setItem(getUserDataKey(session.user.email), JSON.stringify(json.data));
+        } catch { /* ignore */ }
+      }
+      hasLoadedCloudRef.current = true;
+      setSyncStatus('synced');
+      if (!silent) showToast('Synced latest data from Neon DB!', 'success');
+    } catch {
+      if (!silent) setSyncStatus('local');
+    }
+  };
+
+  // Auto-pull on mount/session change, on tab focus, and every 10 seconds
+  useEffect(() => {
+    if (!session?.token || session.mode !== 'neon') {
+      hasLoadedCloudRef.current = false;
+      setSyncStatus('local');
+      return;
+    }
+
+    hasLoadedCloudRef.current = false;
+    pullFromCloud(true);
+
+    const onFocus = () => pullFromCloud(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') pullFromCloud(true);
+    };
+    const timer = setInterval(() => pullFromCloud(true), 10000);
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [session?.token, session?.mode]);
+
+  // Persist user data locally & push EVERY edit (including delete/reset/erase) to Neon immediately
   useEffect(() => {
     if (!session?.user?.email) return;
     try {
@@ -701,6 +762,15 @@ export default function App() {
       return;
     }
 
+    // Never push back data that was just pulled from Neon
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    // Wait for initial cloud pull before pushing so a fresh device never overwrites Neon
+    if (!hasLoadedCloudRef.current) return;
+
+    lastLocalEditRef.current = Date.now();
     const timer = setTimeout(async () => {
       try {
         setSyncStatus('syncing');
@@ -717,7 +787,7 @@ export default function App() {
       } catch {
         setSyncStatus('local');
       }
-    }, 600);
+    }, 250);
 
     return () => clearTimeout(timer);
   }, [data, session]);
@@ -763,6 +833,8 @@ export default function App() {
           return;
         }
         const nextSession = { token: json.token, user: json.user, mode: 'neon' };
+        skipNextSaveRef.current = true;
+        hasLoadedCloudRef.current = true;
         setSession(nextSession);
         try { localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(nextSession)); } catch { /* ignore */ }
         if (json.data && Array.isArray(json.data.habits)) setData(json.data);
@@ -1943,10 +2015,15 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center justify-between pt-1 border-t border-white/5">
-              <span className="text-[10px] font-semibold flex items-center gap-1 text-emerald-400">
+              <button
+                type="button"
+                onClick={() => pullFromCloud(false)}
+                title="Sync latest changes from Neon database"
+                className="text-[10px] font-semibold flex items-center gap-1 text-emerald-400 hover:underline"
+              >
                 <Cloud className="w-3 h-3" />
                 {syncStatus === 'synced' ? 'Neon Synced' : syncStatus === 'syncing' ? 'Syncing...' : 'Local Mode'}
-              </span>
+              </button>
               <button
                 onClick={handleLogout}
                 className={`text-[10px] font-bold flex items-center gap-1 ${ui.textMuted} hover:text-rose-400`}
